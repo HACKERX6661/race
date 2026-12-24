@@ -1,0 +1,131 @@
+# Kopie des GitHub-Actions-Workflows für GitHub Pages.
+# Diese Datei liegt absichtlich sichtbar im Hauptordner, weil ZIP-Downloads den
+# versteckten Ordner .github oft weglassen.
+#
+# So aktivieren: auf GitHub "Add file" -> "Create new file", als Namen
+#   .github/workflows/deploy.yml
+# eingeben und diesen Inhalt (ab der Zeile "name:") einfügen.
+# Existiert die Datei schon: öffnen -> Stift-Symbol -> alles markieren -> einfügen -> Commit.
+#
+# Der Workflow findet das Projekt automatisch – egal, ob index.html, package.json
+# und src/ direkt im Repo-Hauptordner liegen oder in einem Unterordner (z. B. yeah-gta6/).
+# Er baut die App, veröffentlicht sie über GitHub Actions UND schreibt den fertigen
+# Build nach docs/, damit auch der Branch-Deploy (main /docs) die App ausliefert.
+
+name: Deploy Vice Coast to GitHub Pages
+
+on:
+  push:
+    branches: ['main', 'master']
+    paths-ignore:
+      - 'docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.find.outputs.ready }}
+      pages: ${{ steps.pages.outcome }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Projektordner finden
+        id: find
+        shell: bash
+        run: |
+          # Das Projekt kann direkt im Repo-Hauptordner liegen oder in einem
+          # Unterordner (z. B. yeah-gta6/), wenn der Upload den Ordner mitgebracht hat.
+          DIR="."
+          if [ ! -f "src/main.tsx" ]; then
+            CANDIDATE="$(find . -maxdepth 4 -type f -path '*/src/main.tsx' -not -path '*/node_modules/*' -not -path './docs/*' | head -n 1)"
+            DIR=""
+            if [ -n "$CANDIDATE" ]; then
+              DIR="$(dirname "$(dirname "$CANDIDATE")")"
+            fi
+          fi
+          if [ -z "$DIR" ]; then
+            echo "::notice::Kein Quellcode (src/main.tsx) im Repo gefunden – es wird nichts gebaut. Der fertige Build in docs/ wird vom Branch-Deploy ausgeliefert."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "dir=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "Projektordner: $DIR"
+
+      - name: Setup Node
+        if: steps.find.outputs.ready == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        if: steps.find.outputs.ready == 'true'
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Build production bundle
+        if: steps.find.outputs.ready == 'true'
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: npm run build
+
+      - name: Prepare Pages artifact
+        if: steps.find.outputs.ready == 'true'
+        shell: bash
+        run: touch "${{ steps.find.outputs.dir }}/dist/.nojekyll"
+
+      - name: Fertigen Build nach docs/ schreiben (Fallback für Branch-Deploy)
+        if: steps.find.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIST="${{ steps.find.outputs.dir }}/dist"
+          mkdir -p docs
+          cp "$DIST/vice-coast-1zu1.html" docs/index.html
+          touch docs/.nojekyll
+          if git diff --quiet -- docs && git ls-files --error-unmatch docs/index.html >/dev/null 2>&1; then
+            echo "docs/ ist bereits aktuell."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs
+          git commit -m "chore: fertigen Build nach docs/ schreiben"
+          BRANCH="${GITHUB_REF_NAME:-main}"
+          git pull --rebase origin "$BRANCH" || true
+          git push origin "HEAD:$BRANCH"
+
+      - name: Configure Pages
+        id: pages
+        if: steps.find.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        if: steps.find.outputs.ready == 'true' && steps.pages.outcome == 'success'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ steps.find.outputs.dir }}/dist
+
+  deploy:
+    if: needs.build.outputs.ready == 'true' && needs.build.outputs.pages == 'success'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
