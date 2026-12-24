@@ -168,6 +168,9 @@ function dismissToast(el, instant = false) {
 
 function showError(message) {
   const overlay = $('error-overlay');
+  const isWebgl = /webgl/i.test(message || '');
+  const title = overlay.querySelector('.panel-title');
+  if (title) title.textContent = isWebgl ? 'WebGL2 required' : 'Couldn\u2019t start the game';
   setText($('error-message'), message);
   overlay.classList.remove('hidden');
   setText(ui.debug.errors, 'shaderErrors: --');
@@ -265,7 +268,7 @@ function renderMenuView() {
 
 function renderBotLevel() {
   const lv = getBotLevel(storage.state.botDifficulty);
-  $('#bot-level-tabs button').forEach((b) => b.classList.toggle('active', b.dataset.bot === lv.id));
+  $$('#bot-level-tabs button').forEach((b) => b.classList.toggle('active', b.dataset.bot === lv.id));
   const desc = $('bot-level-desc');
   if (desc) desc.textContent = lv.tag + ' — ' + lv.desc;
 }
