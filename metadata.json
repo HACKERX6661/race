@@ -1,8 +1,0 @@
-{
-  "name": "Vice Coast — Open-World 3D City & Ocean",
-  "description": "4K open-world coastal city explorer featuring walkable interiors (Vice Armory Gun Shop, Leonida National Bank with ATMs and Vault, Fresh Coast Fruit Market), working vehicle & ballistic physics, LKW cargo highways, 1-5 star SWAT & Helicopter pursuits, and dynamic sunrise-to-night ocean waves.",
-  "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
-}
