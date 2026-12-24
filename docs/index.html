@@ -1,0 +1,618 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="theme-color" content="#070b13" />
+    <title>Horizon Drive 3D — Savanna &amp; Tokyo WebGL2 Racing</title>
+    <script type="module" crossorigin src="./assets/index-CRWo3oKN.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-Br25nWKZ.css">
+  </head>
+  <body>
+    <div id="app-shell">
+      <!-- Real WebGL2 three.js viewport (no Canvas 2D fallback) -->
+      <div id="webgl-mount" aria-label="Horizon Drive 3D WebGL2 viewport"></div>
+
+      <!-- Subtle speed-line / vignette overlay while boosting -->
+      <div id="fx-speedlines" class="fx-speedlines" aria-hidden="true"></div>
+      <div class="fx-vignette" aria-hidden="true"></div>
+
+      <!-- Top navigation bar (hidden during active race HUD) -->
+      <header id="top-nav" class="top-nav">
+        <button id="brand-home" class="brand" type="button" aria-label="Horizon Drive 3D home">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 24" width="30" height="22" fill="none">
+              <path d="M2 20L11 4h8l-3.5 6.5H23L26 4h4l-9 16h-8l3.5-6.5H9L6 20H2z" fill="currentColor"/>
+            </svg>
+          </span>
+          <span class="brand-text">HORIZON<span>DRIVE</span></span>
+        </button>
+
+        <nav class="nav-tabs" aria-label="Main sections">
+          <button class="nav-tab" data-route="menu" type="button">Drive</button>
+          <button class="nav-tab" data-route="garage" type="button">Garage</button>
+          <button class="nav-tab" data-route="pass" type="button">Horizon Pass</button>
+          <button class="nav-tab" data-route="online" type="button">Online</button>
+        </nav>
+
+        <div class="profile-strip">
+          <div class="profile-chip">
+            <span class="chip-label">Level</span>
+            <span id="chip-level" class="chip-value">1</span>
+          </div>
+          <div class="profile-chip xp-chip">
+            <span class="chip-label">XP</span>
+            <div class="xp-mini-track"><div id="chip-xp-fill" class="xp-mini-fill"></div></div>
+            <span id="chip-xp-value" class="chip-value">0</span>
+          </div>
+          <div class="profile-chip credits-chip">
+            <span class="chip-label">Credits</span>
+            <span id="chip-credits" class="chip-value">12,500</span>
+          </div>
+          <button id="btn-dev-entry" class="dev-entry" type="button" aria-label="Developer access" title="Developer access">DEV</button>
+        </div>
+      </header>
+
+      <!-- ===================== RACE HUD ===================== -->
+      <section id="hud" class="hud hidden" aria-label="Race HUD">
+        <!-- Top-left: race progress % and timer -->
+        <div class="hud-topleft">
+          <div class="race-progress-card glass-card">
+            <div class="progress-head">
+              <div class="progress-percent-wrap">
+                <span id="hud-progress-pct" class="progress-pct">0%</span>
+                <span class="progress-label">Progress</span>
+              </div>
+              <div class="progress-meta">
+                <div class="meta-row">
+                  <span class="meta-label">Time</span>
+                  <span id="hud-time" class="meta-value">00:00.0</span>
+                </div>
+                <div class="meta-row">
+                  <span class="meta-label">Best</span>
+                  <span id="hud-best" class="meta-value">--:--.-</span>
+                </div>
+                <div class="meta-row">
+                  <span class="meta-label">Pos</span>
+                  <span id="hud-pos" class="meta-value">1/4</span>
+                </div>
+              </div>
+            </div>
+            <div class="progress-track">
+              <div id="hud-progress-bar" class="progress-fill"></div>
+              <div id="hud-progress-rival" class="progress-rival" title="Leader"></div>
+            </div>
+            <div class="progress-foot">
+              <span id="hud-map-name">Savanna Mountain Highway</span>
+              <span id="hud-lap">Lap 1/2</span>
+            </div>
+          </div>
+
+          <div id="hud-drift-chip" class="drift-chip">
+            <span class="drift-label">Drift</span>
+            <span id="hud-drift-angle" class="drift-angle">0°</span>
+            <span id="hud-drift-score" class="drift-score">+0 XP</span>
+            <span id="hud-wet-chip" class="wet-chip hidden">Wet</span>
+          </div>
+        </div>
+
+        <!-- Top-center -->
+        <div class="hud-topcenter">
+          <div class="hud-mode-chip glass-card">
+            <span id="hud-session-badge" class="session-badge">SOLO</span>
+            <span id="hud-map-chip">Savanna</span>
+          </div>
+          <div id="banner-toast" class="banner-toast hidden"></div>
+        </div>
+
+        <!-- Top-right controls -->
+        <div class="hud-topright">
+          <button id="btn-hud-online" class="glass-btn" type="button" title="Online room (O)">Online</button>
+          <button id="btn-mute" class="glass-btn" type="button" title="Mute (M)">Sound On</button>
+          <button id="btn-pause" class="glass-btn" type="button" title="Pause (P)">Pause</button>
+        </div>
+
+        <!-- Bottom-left: Circular minimap with GPS racing line -->
+        <div class="hud-bottomleft">
+          <div class="minimap-glass glass-card">
+            <svg id="minimap-svg" class="minimap-svg" viewBox="0 0 220 220" aria-label="Minimap with GPS line">
+              <defs>
+                <radialGradient id="mmBg" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stop-color="#182235" stop-opacity="0.82"/>
+                  <stop offset="100%" stop-color="#090d16" stop-opacity="0.9"/>
+                </radialGradient>
+              </defs>
+              <circle cx="110" cy="110" r="104" fill="url(#mmBg)" stroke="rgba(255,255,255,0.14)" stroke-width="2"/>
+              <circle cx="110" cy="110" r="96" fill="none" stroke="rgba(255,255,255,0.05)" stroke-width="1" stroke-dasharray="4 6"/>
+              <!-- GPS track path (drawn from spline) -->
+              <path id="mm-track-base" d="" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+              <path id="mm-gps-line" d="" fill="none" stroke="#ff9f1c" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+              <g id="mm-rivals"></g>
+              <g id="mm-player">
+                <circle id="mm-player-glow" cx="110" cy="110" r="11" fill="rgba(34,211,238,0.25)"/>
+                <circle id="mm-player-dot" cx="110" cy="110" r="5.5" fill="#22d3ee" stroke="#04121a" stroke-width="2"/>
+              </g>
+            </svg>
+            <div class="minimap-caption">
+              <span class="mm-pin" aria-hidden="true"></span>
+              <span id="minimap-label">SAVANNA</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom-right: Forza-style circular tachometer / speedometer -->
+        <div class="hud-bottomright">
+          <div class="tacho-wrap">
+            <svg class="tacho-svg" viewBox="0 0 220 220" aria-label="Speedometer and tachometer">
+              <defs>
+                <linearGradient id="tachGrad" x1="0%" y1="100%" x2="100%" y2="0%">
+                  <stop offset="0%" stop-color="#22d3ee"/>
+                  <stop offset="65%" stop-color="#fbbf24"/>
+                  <stop offset="100%" stop-color="#ef4444"/>
+                </linearGradient>
+                <radialGradient id="tachBg" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stop-color="#141d2e" stop-opacity="0.9"/>
+                  <stop offset="100%" stop-color="#070b12" stop-opacity="0.94"/>
+                </radialGradient>
+              </defs>
+              <circle cx="110" cy="110" r="103" fill="url(#tachBg)" stroke="rgba(255,255,255,0.14)" stroke-width="2"/>
+              <!-- Tach arc background (240° sweep from 150° to 390°) -->
+              <path d="M 52 161 A 88 88 0 1 1 168 161" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="10" stroke-linecap="round"/>
+              <path id="tach-arc" d="M 52 161 A 88 88 0 1 1 168 161" fill="none" stroke="url(#tachGrad)" stroke-width="10" stroke-linecap="round" stroke-dasharray="0 999"/>
+              <!-- Tick marks -->
+              <g id="tach-ticks" stroke="rgba(255,255,255,0.45)" stroke-width="2"></g>
+              <!-- Needle -->
+              <g id="tach-needle" transform="rotate(-120 110 110)">
+                <line x1="110" y1="110" x2="110" y2="34" stroke="#ff6b3d" stroke-width="3.2" stroke-linecap="round"/>
+                <circle cx="110" cy="110" r="6" fill="#ff6b3d"/>
+              </g>
+              <!-- Nitro mini arc inside -->
+              <path d="M 76 148 A 62 62 0 0 1 144 148" fill="none" stroke="rgba(34,211,238,0.18)" stroke-width="5" stroke-linecap="round"/>
+              <path id="nitro-arc" d="M 76 148 A 62 62 0 0 1 144 148" fill="none" stroke="#22d3ee" stroke-width="5" stroke-linecap="round" stroke-dasharray="0 999"/>
+            </svg>
+            <div class="tacho-readout">
+              <span id="hud-speed" class="speed-number">0</span>
+              <span class="speed-kmh">KM/H</span>
+              <div class="gear-row">
+                <span class="gear-word">GEAR</span>
+                <span id="hud-gear" class="gear-number">1</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom-center controls hint & nitro pill -->
+        <div class="hud-bottomcenter">
+          <div class="hud-dark-keys">
+            <span><kbd>W</kbd><kbd>↑</kbd> Gas</span>
+            <span><kbd>A</kbd><kbd>D</kbd> Steer</span>
+            <span><kbd>S</kbd> Brake</span>
+            <span><kbd>Space</kbd> Nitro</span>
+            <span><kbd>Shift</kbd> Drift</span>
+            <span><kbd>C</kbd> Camera</span>
+          </div>
+        </div>
+
+        <!-- Route enforcement warning: WRONG WAY / OFF TRACK / AUTO-RESPAWN -->
+        <div id="hud-weather-chip" class="weather-chip hidden">Clear</div>
+        <div id="hud-damage" class="hud-damage hidden" aria-label="Car damage">
+          <span class="hud-damage-label">Car health</span>
+          <div class="hud-damage-track"><div id="hud-damage-fill" class="hud-damage-fill"></div></div>
+        </div>
+        <div id="hud-countdown" class="hud-countdown hidden" aria-live="assertive">3</div>
+        <div id="hud-warning" class="hud-warning hidden" role="alert" aria-live="assertive">
+          <strong id="hud-warning-title">WRONG WAY</strong>
+          <span id="hud-warning-sub">Turn around and follow the road</span>
+        </div>
+      </section>
+
+      <!-- ===================== TOUCH CONTROLS ===================== -->
+      <div id="touch-controls" class="touch-controls hidden" aria-label="Touch driving controls">
+        <div class="touch-group touch-steer">
+          <button id="touch-left" class="touch-btn" type="button" aria-label="Steer left">◀</button>
+          <button id="touch-right" class="touch-btn" type="button" aria-label="Steer right">▶</button>
+        </div>
+        <div class="touch-group touch-pedals">
+          <button id="touch-drift" class="touch-btn touch-small" type="button">Drift</button>
+          <button id="touch-brake" class="touch-btn touch-secondary" type="button">Brake</button>
+          <button id="touch-nitro" class="touch-btn touch-nitro" type="button">Nitro</button>
+          <button id="touch-gas" class="touch-btn touch-primary" type="button">Gas</button>
+        </div>
+      </div>
+
+      <!-- ===================== MENU VIEW ===================== -->
+      <section id="view-menu" class="view view-menu hidden" aria-label="Main menu">
+        <div class="menu-hero">
+          <div class="hero-copy">
+            <div class="hero-kicker">
+              <span class="kicker-dot"></span>
+              <span id="hero-map-tag">SAVANNA MOUNTAIN HIGHWAY · DAYLIGHT</span>
+            </div>
+            <h1 class="hero-title">Chase the<br/><span>horizon.</span></h1>
+            <p class="hero-sub">
+              Open asphalt, elevation hills and golden-hour speed on Savanna Mountain Highway — or hunt neon reflections on Tokyo Expressway. Tune your garage, climb the Horizon Pass and race friends P2P.
+            </p>
+            <div class="hero-actions">
+              <button id="btn-quick-race" class="btn-primary btn-lg" type="button">
+                <span>Start race</span>
+                <svg viewBox="0 0 20 20" width="18" height="18" fill="none"><path d="M4 10h11M11 5l5 5-5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+              <button id="btn-open-garage" class="btn-ghost btn-lg" type="button">Open garage</button>
+              <button id="btn-open-online" class="btn-ghost btn-lg" type="button">Play online</button>
+            </div>
+            <div class="bot-level">
+              <span class="tiny-label">Bot difficulty</span>
+              <div id="bot-level-tabs" class="segmented segmented-4 bot-level-tabs" role="group" aria-label="Bot difficulty">
+                <button type="button" data-bot="easy">Easy</button>
+                <button type="button" data-bot="medium" class="active">Medium</button>
+                <button type="button" data-bot="hard">Hard</button>
+                <button type="button" data-bot="ultra">Ultra Hard</button>
+              </div>
+              <span id="bot-level-desc" class="bot-level-desc"></span>
+            </div>
+          </div>
+
+          <div class="hero-cards">
+            <div id="map-select-grid" class="map-select-grid map-select-grid-6" role="group" aria-label="Choose route">
+              <!-- Route cards are rendered from MAPS in src/core/catalog.js -->
+            </div>
+
+            <div class="active-car-card glass-card">
+              <div class="active-car-head">
+                <div>
+                  <span class="tiny-label">Active car</span>
+                  <div id="menu-active-car" class="active-car-name">Starter Coupe</div>
+                </div>
+                <button id="btn-menu-garage" class="btn-link" type="button">Change car</button>
+              </div>
+              <div id="menu-car-stats" class="mini-stat-grid"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== GARAGE VIEW (floating side drawers, open center stage) ===================== -->
+      <section id="view-garage" class="view view-garage hidden" aria-label="Garage and Car Shop">
+        <aside class="garage-drawer garage-drawer-left glass-panel" aria-label="Car list">
+          <div class="garage-header">
+            <div>
+              <span class="tiny-label">Car Shop &amp; Garage</span>
+              <h2 class="panel-title">Collection</h2>
+            </div>
+            <div class="garage-credits">
+              <span class="tiny-label">Credits</span>
+              <span id="garage-credits" class="credits-big">25,000</span>
+            </div>
+          </div>
+          <div class="garage-list" id="garage-car-list"></div>
+        </aside>
+
+        <aside class="garage-drawer garage-drawer-right glass-panel" aria-label="Customizer">
+          <div class="customizer-card">
+            <div class="customizer-head">
+              <div>
+                <h3 id="garage-detail-name" class="detail-name">Starter Coupe</h3>
+                <span id="garage-detail-class" class="detail-class">Street · RWD</span>
+              </div>
+              <span id="garage-detail-price" class="detail-price">Owned</span>
+            </div>
+
+            <div id="garage-detail-stats" class="stat-rows"></div>
+
+            <div class="custom-section">
+              <div class="custom-section-head">
+                <span class="tiny-label">Paint shop</span>
+                <span class="section-hint">Tap a colour to buy &amp; fit</span>
+              </div>
+              <div id="paint-swatches" class="swatch-grid swatch-grid-shop"></div>
+              <div class="paint-custom">
+                <span class="tiny-label">Custom paint <span class="section-hint">free mix</span></span>
+                <div class="paint-custom-row">
+                  <input type="color" id="paint-custom-input" class="paint-color-input" value="#1d4ed8" aria-label="Pick a custom paint colour" />
+                  <input type="text" id="paint-hex-input" class="text-input paint-hex-input" value="#1d4ed8" maxlength="7" spellcheck="false" autocomplete="off" aria-label="Custom paint hex code" />
+                  <button type="button" id="btn-paint-apply" class="btn-primary paint-apply-btn">Apply</button>
+                </div>
+                <div id="custom-paint-swatches" class="swatch-grid custom-paint-grid" aria-label="Saved custom paints"></div>
+              </div>
+            </div>
+
+            <div class="custom-section">
+              <span class="tiny-label">Finish</span>
+              <div id="finish-tabs" class="segmented segmented-4">
+                <button type="button" data-finish="metallic">Metallic</button>
+                <button type="button" data-finish="matte">Matte</button>
+                <button type="button" data-finish="chrome">Chrome</button>
+                <button type="button" data-finish="carbon">Carbon</button>
+              </div>
+            </div>
+
+            <div class="custom-section">
+              <span class="tiny-label">Spoiler</span>
+              <div id="spoiler-tabs" class="segmented">
+                <button type="button" data-spoiler="ducktail">Ducktail</button>
+                <button type="button" data-spoiler="gt">GT Wing</button>
+                <button type="button" data-spoiler="swan">Swan Neck</button>
+              </div>
+            </div>
+
+            <div class="custom-section">
+              <span class="tiny-label">Rims</span>
+              <div id="rim-tabs" class="upgrade-grid" role="group" aria-label="Rim style"></div>
+            </div>
+
+            <div class="custom-section">
+              <span class="tiny-label">Tyres</span>
+              <div id="tire-tabs" class="upgrade-grid" role="group" aria-label="Tyre compound"></div>
+              <span id="tire-desc" class="upgrade-desc"></span>
+            </div>
+
+            <div class="customizer-actions">
+              <button id="btn-garage-action" class="btn-primary btn-full" type="button">Equip car</button>
+              <button id="btn-garage-back" class="btn-ghost btn-full" type="button">Back to menu</button>
+            </div>
+          </div>
+        </aside>
+
+        <div class="garage-center-ui">
+          <div id="garage-cam-tabs" class="garage-cam-tabs" role="group" aria-label="Quick-swap camera angle">
+            <button type="button" data-shot="0" class="active"><span class="cam-idx">01</span>3/4 Front</button>
+            <button type="button" data-shot="1"><span class="cam-idx">02</span>Rear Wing</button>
+            <button type="button" data-shot="2"><span class="cam-idx">03</span>Hood</button>
+            <button type="button" data-shot="3"><span class="cam-idx">04</span>Carbon Detail</button>
+          </div>
+          <div class="garage-stage-note">
+            <span class="turntable-pill">Live 3D turntable</span>
+            <p>Drag the viewport to spin the car · <kbd>C</kbd> cycles camera angles</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== HORIZON PASS VIEW ===================== -->
+      <section id="view-pass" class="view view-pass hidden" aria-label="Horizon Pass">
+        <div class="pass-panel glass-panel">
+          <div class="pass-header">
+            <div>
+              <span class="tiny-label">Season 1 · Open Road</span>
+              <h2 class="panel-title">Horizon Pass</h2>
+            </div>
+            <div class="pass-xp-wrap">
+              <div class="pass-level-badge">
+                <span class="tiny-label">Level</span>
+                <strong id="pass-level">1</strong>
+              </div>
+              <div class="pass-xp-main">
+                <div class="pass-xp-head">
+                  <span>Season XP</span>
+                  <span id="pass-xp-text">0 / 1000 XP</span>
+                </div>
+                <div class="pass-xp-track"><div id="pass-xp-fill" class="pass-xp-fill"></div></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="pass-toolbar">
+            <div class="segmented pass-track-tabs" id="pass-track-tabs">
+              <button type="button" data-track="free" class="active">Free Track</button>
+              <button type="button" data-track="premium">Premium Track</button>
+            </div>
+            <div class="pass-premium-box">
+              <span id="pass-premium-status" class="premium-status">Premium locked</span>
+              <button id="btn-pass-premium" class="btn-premium" type="button">Unlock Premium Pass</button>
+            </div>
+          </div>
+
+          <div class="quest-head">
+            <span class="tiny-label">Quest board</span>
+            <span id="quest-summary" class="quest-summary"></span>
+          </div>
+          <div id="quest-list" class="quest-list" aria-label="Quests"></div>
+
+          <div id="pass-tiers" class="pass-tiers" aria-label="Reward tiers"></div>
+        </div>
+      </section>
+
+      <!-- ===================== ONLINE VIEW ===================== -->
+      <section id="view-online" class="view view-online hidden" aria-label="Online multiplayer">
+        <div class="online-panel glass-panel">
+          <div class="online-header">
+            <div>
+              <span class="tiny-label">Peer-to-peer multiplayer</span>
+              <h2 class="panel-title">Play with friends</h2>
+            </div>
+            <span class="online-static-badge">Works on GitHub Pages</span>
+          </div>
+
+          <p class="online-desc">
+            Create a room and share the 4-letter code, or join a friend's room. Connections use PeerJS (WebRTC P2P) with a local BroadcastChannel fallback so multiple tabs in this browser can join even without a relay server.
+          </p>
+
+          <div class="online-grid">
+            <div class="online-card glass-card">
+              <span class="tiny-label">Your driver profile</span>
+              <label class="field-label" for="online-name">Display name</label>
+              <input id="online-name" class="text-input" type="text" maxlength="16" placeholder="Driver" autocomplete="off" />
+
+              <div class="online-divider"></div>
+              <span class="tiny-label">Host a race</span>
+              <button id="btn-create-room" class="btn-primary btn-full" type="button">Create room</button>
+              <div id="room-code-box" class="room-code-box hidden">
+                <span class="tiny-label">Room code</span>
+                <div id="room-code-value" class="room-code-value">ABCD</div>
+                <button id="btn-copy-room" class="btn-ghost btn-sm" type="button">Copy code</button>
+              </div>
+            </div>
+
+            <div class="online-card glass-card">
+              <span class="tiny-label">Join a race</span>
+              <label class="field-label" for="online-code-input">4-letter room code</label>
+              <div class="join-row">
+                <input id="online-code-input" class="text-input room-input" type="text" maxlength="4" placeholder="ABCD" autocomplete="off" />
+                <button id="btn-join-room" class="btn-primary" type="button">Join</button>
+              </div>
+              <div class="online-divider"></div>
+              <span class="tiny-label">Connection</span>
+              <div id="online-status" class="online-status">Not connected</div>
+              <div id="online-players" class="online-players"></div>
+            </div>
+          </div>
+
+          <div class="online-actions">
+            <button id="btn-online-race" class="btn-primary btn-lg" type="button">Start online race</button>
+            <button id="btn-leave-room" class="btn-ghost" type="button">Leave room</button>
+            <button id="btn-online-back" class="btn-ghost" type="button">Back to menu</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== NON-BLOCKING TOASTS (Pass XP / credits / purchases) ===================== -->
+      <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
+      <!-- Impact flash shown briefly on hard crashes (purely cosmetic) -->
+      <div id="crash-flash" class="crash-flash" aria-hidden="true"></div>
+
+      <!-- ===================== PAUSE OVERLAY ===================== -->
+      <div id="pause-overlay" class="modal-overlay hidden">
+        <div class="modal-card glass-panel">
+          <span class="tiny-label">Session paused</span>
+          <h2 class="panel-title">Paused</h2>
+          <div class="pause-summary" id="pause-summary"></div>
+          <div class="modal-actions">
+            <button id="btn-resume" class="btn-primary btn-full" type="button">Resume race</button>
+            <button id="btn-restart" class="btn-ghost btn-full" type="button">Restart session</button>
+            <button id="btn-pause-garage" class="btn-ghost btn-full" type="button">Garage</button>
+            <button id="btn-menu" class="btn-ghost btn-full" type="button">Quit to menu</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ===================== WEBGL2 ERROR OVERLAY ===================== -->
+      <div id="error-overlay" class="modal-overlay hidden">
+        <div class="modal-card glass-panel">
+          <span class="tiny-label">Renderer error</span>
+          <h2 class="panel-title">WebGL2 required</h2>
+          <p id="error-message" class="error-copy"></p>
+        </div>
+      </div>
+
+      <!-- ===================== DEV ACCESS GATE ===================== -->
+      <div id="dev-gate" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="dev-gate-title">
+        <div class="modal-card glass-panel dev-gate-card">
+          <span class="tiny-label">Restricted area</span>
+          <h2 id="dev-gate-title" class="panel-title">Developer access</h2>
+          <p class="dev-copy">Enter the developer code to unlock the dev toolkit on this device.</p>
+          <form id="dev-gate-form" class="dev-gate-form" autocomplete="off">
+            <input id="dev-code-input" class="text-input dev-code-input" type="password" inputmode="numeric" maxlength="8" placeholder="Code" aria-label="Developer code" autocomplete="off" />
+            <button class="btn-primary" type="submit">Unlock</button>
+          </form>
+          <div id="dev-gate-msg" class="dev-gate-msg" aria-live="polite"></div>
+          <div class="modal-actions">
+            <button id="btn-dev-cancel" class="btn-ghost btn-full" type="button">Close</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ===================== DEV PANEL ===================== -->
+      <div id="dev-panel" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="dev-panel-title">
+        <div class="modal-card glass-panel dev-panel-card">
+          <div class="dev-head">
+            <div>
+              <span class="tiny-label">Toolkit</span>
+              <h2 id="dev-panel-title" class="panel-title">Dev mode</h2>
+            </div>
+            <div id="dev-status" class="dev-status">idle</div>
+          </div>
+          <div class="dev-scroll">
+            <section class="dev-section">
+              <h3>Account</h3>
+              <div class="dev-btn-grid">
+                <button type="button" class="dev-btn" data-dev="credits" data-arg="10000">+10,000 cr</button>
+                <button type="button" class="dev-btn" data-dev="credits" data-arg="100000">+100,000 cr</button>
+                <button type="button" class="dev-btn" data-dev="xp" data-arg="1000">+1 pass tier</button>
+                <button type="button" class="dev-btn" data-dev="xp" data-arg="5000">+5 pass tiers</button>
+                <button type="button" class="dev-btn" data-dev="premium">Unlock premium pass</button>
+                <button type="button" class="dev-btn" data-dev="unlock-all">Unlock all cars, paints &amp; parts</button>
+              </div>
+            </section>
+            <section class="dev-section">
+              <h3>World</h3>
+              <label class="dev-row" for="dev-hour"><span>Time of day <b id="dev-hour-label">12:00</b></span>
+                <input id="dev-hour" type="range" min="0" max="23.9" step="0.1" value="12" />
+              </label>
+              <label class="dev-check"><input id="dev-freeze-time" type="checkbox" /> <span>Freeze clock</span></label>
+              <div class="dev-two">
+                <label class="dev-select"><span>Next race map</span>
+                  <select id="dev-map" class="text-input"><option value="">Auto (random)</option></select>
+                </label>
+                <label class="dev-select"><span>Next race weather</span>
+                  <select id="dev-weather" class="text-input"><option value="">Auto (random)</option></select>
+                </label>
+              </div>
+              <div class="dev-two">
+                <label class="dev-select"><span>Dev bot level</span>
+                  <select id="dev-bot-level" class="text-input">
+                    <option value="easy">Easy</option>
+                    <option value="medium" selected>Medium</option>
+                    <option value="hard">Hard</option>
+                    <option value="ultra">Ultra Hard</option>
+                  </select>
+                </label>
+                <label class="dev-check dev-check-inline"><input id="dev-bot-override" type="checkbox" /> <span>Force this bot level in races</span></label>
+              </div>
+            </section>
+            <section class="dev-section">
+              <h3>On-track cheats</h3>
+              <label class="dev-check"><input id="dev-invincible" type="checkbox" /> <span>Invincible (no damage, no wrecks)</span></label>
+              <label class="dev-check"><input id="dev-freeze-bots" type="checkbox" /> <span>Freeze rival bots</span></label>
+              <label class="dev-row" for="dev-speed"><span>Player top speed <b id="dev-speed-label">×1.00</b></span>
+                <input id="dev-speed" type="range" min="0.5" max="2.5" step="0.05" value="1" />
+              </label>
+              <div class="dev-btn-grid">
+                <button type="button" class="dev-btn" data-dev="jump">Jump</button>
+                <button type="button" class="dev-btn" data-dev="teleport">Teleport to next gate</button>
+                <button type="button" class="dev-btn" data-dev="nitro">Refill nitro</button>
+                <button type="button" class="dev-btn" data-dev="race">Start race now</button>
+              </div>
+            </section>
+            <section class="dev-section">
+              <h3>Quests</h3>
+              <div class="dev-btn-grid">
+                <button type="button" class="dev-btn" data-dev="quests-done">Complete all quests</button>
+                <button type="button" class="dev-btn" data-dev="quests-claim">Claim all ready quests</button>
+              </div>
+            </section>
+            <section class="dev-section">
+              <h3>Danger zone</h3>
+              <div class="dev-btn-grid">
+                <button type="button" class="dev-btn dev-danger" data-dev="lock">Lock dev mode</button>
+                <button type="button" class="dev-btn dev-danger" data-dev="wipe">Wipe save (keeps dev mode)</button>
+              </div>
+            </section>
+          </div>
+          <div class="modal-actions dev-actions">
+            <button id="btn-dev-close" class="btn-primary btn-full" type="button">Close</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Floating dev button: only shown once dev mode is unlocked -->
+      <button id="dev-fab" class="dev-fab hidden" type="button" aria-label="Open dev panel" title="Dev panel">DEV</button>
+
+      <!-- Status / debug pill -->
+      <div id="debug-pill" class="debug-pill" aria-live="polite">
+        <span id="dbg-backend" class="dbg-ok">WebGL2</span>
+        <span class="dbg-sep">·</span>
+        <span id="dbg-profile">Savanna Mountain (ACES)</span>
+        <span class="dbg-sep">·</span>
+        <span id="dbg-fps">-- FPS</span>
+        <span class="dbg-sep">·</span>
+        <span id="dbg-errors" class="dbg-ok">shaderErrors: 0</span>
+        <span class="dbg-sep">·</span>
+        <span id="dbg-assets" class="dbg-ok">Procedural 3D</span>
+        <span class="dbg-sep">·</span>
+        <span id="dbg-audio" class="dbg-ok" title="Web Audio status">audio: ok</span>
+        <span class="dbg-sep">·</span>
+        <span id="dbg-net" class="dbg-ok" title="PeerJS multiplayer status">net: idle</span>
+      </div>
+    </div>
+
+  </body>
+</html>
