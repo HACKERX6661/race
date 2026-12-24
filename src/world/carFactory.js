@@ -936,8 +936,8 @@ export class CarVisual {
     const positions = [
       { x: -1, z: -s.axleF, front: true },
       { x: 1, z: -s.axleF, front: true },
-      { x: -1, z: s.axleR, front: false },
-      { x: 1, z: s.axleR, front: false },
+      { x: -1, z: -s.axleR, front: false },
+      { x: 1, z: -s.axleR, front: false },
     ];
     for (const p of positions) {
       const pivot = new THREE.Group();
