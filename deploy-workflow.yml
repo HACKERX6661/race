@@ -1,0 +1,87 @@
+# Horizon Drive 3D — copy of the GitHub Actions workflow.
+# This file sits visibly in the project root because ZIP downloads sometimes skip
+# the hidden .github folder.
+#
+# ONLY needed if your Pages Source is set to "GitHub Actions".
+# If you use "Deploy from a branch -> main -> /docs", ignore this file: the
+# prebuilt game is already in docs/ and GitHub serves it directly.
+#
+# To add it on GitHub: "Add file" -> "Create new file", name it
+#   .github/workflows/deploy.yml
+# and paste everything below starting from the line "name:".
+
+name: Deploy Horizon Drive 3D to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Prepare Pages artifact
+        run: touch dist/.nojekyll
+
+      - name: Sync prebuilt site into docs/ (fallback for branch deploys)
+        run: |
+          set -euo pipefail
+          rm -rf docs
+          mkdir -p docs
+          cp -R dist/. docs/
+          touch docs/.nojekyll
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A docs
+          if git diff --cached --quiet; then
+            echo "docs/ already up to date"
+            exit 0
+          fi
+          git commit -m "chore: sync built site into docs/"
+          git pull --rebase --autostash origin "${GITHUB_REF_NAME}" || true
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
