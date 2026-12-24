@@ -288,6 +288,13 @@
 
         <aside class="garage-drawer garage-drawer-right glass-panel" aria-label="Customizer">
           <div class="customizer-card">
+            <nav id="garage-section-nav" class="garage-section-nav" aria-label="Customizer sections">
+              <button type="button" data-sec="sec-paint" class="active">Paint</button>
+              <button type="button" data-sec="sec-finish">Finish</button>
+              <button type="button" data-sec="sec-spoiler">Spoiler</button>
+              <button type="button" data-sec="sec-rims">Rims</button>
+              <button type="button" data-sec="sec-tires">Tyres</button>
+            </nav>
             <div class="customizer-head">
               <div>
                 <h3 id="garage-detail-name" class="detail-name">Starter Coupe</h3>
@@ -298,7 +305,7 @@
 
             <div id="garage-detail-stats" class="stat-rows"></div>
 
-            <div class="custom-section">
+            <div class="custom-section" id="sec-paint">
               <div class="custom-section-head">
                 <span class="tiny-label">Paint shop</span>
                 <span class="section-hint">Tap a colour to buy &amp; fit</span>
@@ -315,7 +322,7 @@
               </div>
             </div>
 
-            <div class="custom-section">
+            <div class="custom-section" id="sec-finish">
               <span class="tiny-label">Finish</span>
               <div id="finish-tabs" class="segmented segmented-4">
                 <button type="button" data-finish="metallic">Metallic</button>
@@ -325,7 +332,7 @@
               </div>
             </div>
 
-            <div class="custom-section">
+            <div class="custom-section" id="sec-spoiler">
               <span class="tiny-label">Spoiler</span>
               <div id="spoiler-tabs" class="segmented">
                 <button type="button" data-spoiler="ducktail">Ducktail</button>
@@ -334,12 +341,12 @@
               </div>
             </div>
 
-            <div class="custom-section">
+            <div class="custom-section" id="sec-rims">
               <span class="tiny-label">Rims</span>
               <div id="rim-tabs" class="upgrade-grid" role="group" aria-label="Rim style"></div>
             </div>
 
-            <div class="custom-section">
+            <div class="custom-section" id="sec-tires">
               <span class="tiny-label">Tyres</span>
               <div id="tire-tabs" class="upgrade-grid" role="group" aria-label="Tyre compound"></div>
               <span id="tire-desc" class="upgrade-desc"></span>

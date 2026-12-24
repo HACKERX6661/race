@@ -832,24 +832,38 @@ function updateMinimapDots(hud) {
   }
 }
 
-// Route warning banner (WRONG WAY / OFF TRACK). The engine only reports a state string;
-// the DOM is touched when that state actually changes so this stays cheap every frame.
+// Route warning banner (WRONG WAY / OFF TRACK + breach countdown). The HUD DOM is only touched
+// when the state or the countdown text actually changes, so this stays cheap every frame.
 let routeWarnKey = '';
-function updateRouteWarning(state) {
+let routeWarnSub = '';
+function updateRouteWarning(state, offLeft = 0) {
   const el = $('hud-warning');
   if (!el) return;
   const key = state || '';
-  if (key === routeWarnKey) return;
-  routeWarnKey = key;
   if (!key) {
-    el.classList.add('hidden');
+    if (routeWarnKey !== '' || routeWarnSub !== '') {
+      routeWarnKey = '';
+      routeWarnSub = '';
+      el.classList.add('hidden');
+    }
     return;
   }
-  const off = key === 'off';
-  setText($('hud-warning-title'), off ? 'OFF TRACK' : 'WRONG WAY');
-  setText($('hud-warning-sub'), off ? 'Get back on the road — respawning…' : 'Turn around and follow the road');
-  el.classList.toggle('hud-warning-off', off);
-  el.classList.remove('hidden');
+  if (key !== routeWarnKey) {
+    routeWarnKey = key;
+    routeWarnSub = '';
+    const off = key === 'off';
+    setText($('hud-warning-title'), off ? 'OFF TRACK' : 'WRONG WAY');
+    el.classList.toggle('hud-warning-off', off);
+    el.classList.remove('hidden');
+  }
+  // Off-track: live countdown of the barrier-breach grace (3.0 s → 0.0 s)
+  const sub = key === 'off'
+    ? (offLeft > 0 ? `Off the road — back in ${offLeft.toFixed(1)}s` : 'Return to the road')
+    : 'Turn around and follow the road';
+  if (sub !== routeWarnSub) {
+    routeWarnSub = sub;
+    setText($('hud-warning-sub'), sub);
+  }
 }
 
 function updateHud(hud, dt) {
@@ -876,7 +890,7 @@ function updateHud(hud, dt) {
   setText($('hud-drift-score'), `+${hud.driftXp} XP`);
   const wetChip = $('hud-wet-chip');
   if (wetChip) wetChip.classList.toggle('hidden', (hud.wet || 0) < 0.25);
-  updateRouteWarning(hud.wrongWay);
+  updateRouteWarning(hud.wrongWay, hud.offRoadLeft);
 
   // Damage bar (0 = wrecked, 100 = pristine)
   const maxHp = hud.maxHealth || 100;
@@ -1130,8 +1144,14 @@ function handleEvent(ev) {
     // Wet gush + tyre hiss (silent until the first user gesture unlocks audio)
     if (audio) audio.playPuddleSplash(ev.intensity);
   } else if (ev.type === 'respawn') {
-    // Auto-respawn: put the driver back on the last valid checkpoint, facing forward
-    pushToast({ kind: 'warn', icon: '↺', title: 'Back on track', text: 'Respawned at the last checkpoint you passed.', ms: 2200 });
+    // Auto-respawn: 'off' = put back where the car left the road, 'wrong' = wrong-way reset,
+    // 'gate' / 'reset' / 'dev' = back to the last valid checkpoint, facing forward.
+    const why = ev.reason === 'off'
+      ? 'Put back where you left the road.'
+      : ev.reason === 'wrong'
+        ? 'Wrong way — back on the road.'
+        : 'Respawned at the last checkpoint you passed.';
+    pushToast({ kind: 'warn', icon: '↺', title: 'Back on track', text: why, ms: 2400 });
   } else if (ev.type === 'air') {
     // Air time from a ramp or crest: clean landings bank bonus XP for the finish payout
     const gain = Math.round(ev.xp || 0);
@@ -1482,9 +1502,44 @@ function bindGarage() {
   const tireTabs = $('tire-tabs');
   if (tireTabs) tireTabs.addEventListener('click', pickUpgrade('tire'));
 
-  $$('#garage-cam-tabs button').forEach((b) => {
+  $('#garage-cam-tabs button').forEach((b) => {
     b.addEventListener('click', () => selectGarageShot(Number(b.dataset.shot)));
   });
+
+  // Section jump nav for the long customizer (Paint → Finish → Spoiler → Rims → Tyres)
+  const secNav = $('garage-section-nav');
+  const customizerCard = secNav ? secNav.closest('.customizer-card') : null;
+  if (secNav && customizerCard) {
+    const navBtns = $('button[data-sec]', secNav);
+    const setNav = (id) => navBtns.forEach((b) => b.classList.toggle('active', b.dataset.sec === id));
+    secNav.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('button[data-sec]') : null;
+      if (!btn) return;
+      const target = $(btn.dataset.sec);
+      if (!target) return;
+      const top = target.getBoundingClientRect().top - customizerCard.getBoundingClientRect().top + customizerCard.scrollTop - 46;
+      customizerCard.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+      setNav(btn.dataset.sec);
+    });
+    let navRaf = 0;
+    customizerCard.addEventListener('scroll', () => {
+      if (navRaf) return;
+      navRaf = requestAnimationFrame(() => {
+        navRaf = 0;
+        if (!navBtns.length) return;
+        const cardBox = customizerCard.getBoundingClientRect();
+        let cur = navBtns[0].dataset.sec;
+        for (const b of navBtns) {
+          const t = $(b.dataset.sec);
+          if (t && t.getBoundingClientRect().top - cardBox.top <= 64) cur = b.dataset.sec;
+        }
+        if (customizerCard.scrollTop > 4 && customizerCard.scrollTop + customizerCard.clientHeight >= customizerCard.scrollHeight - 6) {
+          cur = navBtns[navBtns.length - 1].dataset.sec;
+        }
+        setNav(cur);
+      });
+    }, { passive: true });
+  }
   $('btn-garage-action').addEventListener('click', handleGarageAction);
   $('btn-garage-back').addEventListener('click', () => navigate('menu'));
 

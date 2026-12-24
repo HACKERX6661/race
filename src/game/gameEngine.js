@@ -51,7 +51,7 @@ const MAX_AIR_RISE = 6.5;          // car.y may never be above groundY + this (o
 const MAX_CAR_RISE = 12;           // beyond groundY + this a car is snapped back to its waypoint immediately
 const MAX_TILT = 1.1;              // |pitch| or |roll| above this (rad) → car is reset / respawned
 const RIDE_H = 0.03;               // wheel contact height above the road surface
-const OFF_TRACK_LIMIT = 3.0;       // seconds outside the road + shortcut corridor before respawn
+const OFF_TRACK_LIMIT = 3.0;       // barrier-breach grace: seconds off-road before the car is put back on the road
 const MAX_HEALTH = 100;            // car damage points — reaching 0 wrecks the car and restarts the level
 const COUNTDOWN_SECONDS = 3;       // pre-race countdown (car showcase orbit, inputs locked)
 const SC_TUBE_PAD = 1.6;           // forgiveness around a shortcut lane before it counts as off-track
@@ -831,6 +831,8 @@ export class GameEngine {
       missedGate: false,
       wrongWayT: 0,
       offTrackT: 0,
+      breachLeft: 0, // seconds left in the barrier-breach grace while off-road
+      lastRoad: null, // { x, z, heading, idx } — last on-road pose (return point when the grace runs out)
       health: MAX_HEALTH, // damage points — crashes, scrapes and smashed obstacles eat into this
       maxHealth: MAX_HEALTH,
       wrecked: false, // true once health hits 0 (level restarts from main.js)
@@ -884,6 +886,7 @@ export class GameEngine {
     };
     car.group.position.set(startPos.x, startPos.y + 0.03, startPos.z);
     car.group.rotation.y = yaw0;
+    player.lastRoad = { x: startPos.x, z: startPos.z, heading: yaw0, idx: player.sampleIdx };
 
     // Rivals
     const isOnline = !!online;
@@ -1182,6 +1185,11 @@ export class GameEngine {
     p.scLat = cor.onSc ? cor.scLat : 0;
     p.latMain = cor.latM;
     p.corridorExcess = cor.excess;
+    // Remember the last legal on-road pose: when a barrier breach runs out its grace window the
+    // car is put back exactly here (where it left the road), not at its last checkpoint.
+    if (this.race && !p.finished && cor.excess <= 0 && !cor.onSc) {
+      p.lastRoad = { x: g.x, z: g.z, heading: p.heading, idx: cor.mi };
+    }
     return cor;
   }
 
@@ -1431,43 +1439,18 @@ export class GameEngine {
   }
 
   /**
-   * Integrate the player's horizontal motion for `dt` with continuous collision against the solid
-   * track border: sub-steps of at most BORDER_SUBSTEP metres, each projected back inside the
-   * corridor. Contact is resolved by projection (not a ray), so even a huge single-frame move can
-   * never end up on the far side of a guardrail, wall or barrier at any speed.
+   * Integrate the player's horizontal motion for `dt`. Track barriers are breachable for
+   * OFF_TRACK_LIMIT seconds (see _updateCheckpoints): hit one and the car simply drives through
+   * it, with the on-screen countdown showing how long it has before it is put back on the road.
    */
   _moveWithBorder(p, race, dt) {
+    // Barriers are breachable: during the off-road grace window (OFF_TRACK_LIMIT) the car keeps
+    // driving wherever it points — across the rail, onto grass, plazas or sand. The track corridor
+    // is only used to measure how far outside the road the car is (see _updateCheckpoints).
     const g = p.car.group.position;
-    let curX = g.x;
-    let curZ = g.z;
-    let rem = dt;
-    const res = { x: 0, z: 0, hit: false, cor: null };
-    for (let i = 0; i < BORDER_MAX_SUBSTEPS && rem > 1e-6; i++) {
-      const sp = Math.hypot(p.vx, p.vz);
-      const dtStep = sp > 1e-4 ? Math.min(rem, BORDER_SUBSTEP / sp) : rem;
-      rem -= dtStep;
-      if (p.wallCool > 0) p.wallCool = Math.max(0, p.wallCool - dtStep);
-      this._resolveBorderContact(p, race, dtStep, curX + p.vx * dtStep, curZ + p.vz * dtStep, res);
-      curX = res.x;
-      curZ = res.z;
-      if (res.cor) {
-        p.sampleIdx = res.cor.mi;
-        p.sample = res.cor.ms;
-      }
-    }
-    // Pathological frame (tab-switch catch-up at top speed): one final clamped step, still projected
-    if (rem > 1e-6) {
-      if (p.wallCool > 0) p.wallCool = Math.max(0, p.wallCool - rem);
-      this._resolveBorderContact(p, race, rem, curX + p.vx * rem, curZ + p.vz * rem, res);
-      curX = res.x;
-      curZ = res.z;
-      if (res.cor) {
-        p.sampleIdx = res.cor.mi;
-        p.sample = res.cor.ms;
-      }
-    }
-    g.x = curX;
-    g.z = curZ;
+    g.x += p.vx * dt;
+    g.z += p.vz * dt;
+    if (p.wallCool > 0) p.wallCool = Math.max(0, p.wallCool - dt);
   }
 
   /** Re-clamp the car's bounding box after car-to-car contacts have shoved it sideways. */
@@ -1596,16 +1579,13 @@ export class GameEngine {
     p.vx = fwd2.x * vF + right2.x * vL;
     p.vz = fwd2.z * vF + right2.z * vL;
 
-    // Track boundary: every guardrail, wall, curb and barrier is SOLID. The move is integrated in
-    // sub-steps and the car's bounding box is collided against the corridor border after each one
-    // (see _moveWithBorder): the box is projected back inside, bounced horizontally, scrubbed of
-    // speed and throws sparks — it can never clip or tunnel through at any speed.
+    // Horizontal move. Barriers are breachable for up to OFF_TRACK_LIMIT seconds: crossing one
+    // starts the off-road countdown, and the car is returned to where it left the road if the
+    // countdown runs out (see _updateCheckpoints / _returnToRoad).
     this._moveWithBorder(p, race, dt);
 
     // Car-to-car contact with AI rivals and online racers (horizontal impulse only, never vertical)
     this._resolveCarContacts(dt, p, race);
-    // Contacts can shove the car sideways — make sure its box is still inside the border.
-    this._enforceBorder(p, race, dt);
     // Re-evaluate the corridor at the post-contact position, then integrate vertical motion.
     // (_updatePlayerVertical sets the exact ground height, the ramp arc or the clamped air arc,
     //  and respawns the car if it ever ends up absurdly high or tipped over.)
@@ -2124,32 +2104,38 @@ export class GameEngine {
       }
     }
 
-    // ---- 4. Wrong-way / off-track detection ----
+    // ---- 4. Wrong-way / barrier-breach grace / off-track detection ----
     const along = smp ? p.vx * smp.tangent.x + p.vz * smp.tangent.z : 0;
     const goingWrong = !p.finished && along < -2.5;
     p.wrongWayT = goingWrong ? p.wrongWayT + dt : Math.max(0, p.wrongWayT - dt * 2.5);
-    // Off-track = outside the road + shortcut corridor, or having cut past a required gate
-    const offNow = offCorridor || p.missedGate;
-    p.offTrackT = offNow ? p.offTrackT + dt : Math.max(0, p.offTrackT - dt * 3.5);
+    // Off-road = beyond the barrier line (or off a shortcut lane). The barrier is breachable for
+    // OFF_TRACK_LIMIT seconds: steer back onto the road and the countdown resets to zero at once;
+    // still off-road when it runs out → the car is put back where it last was on the road.
+    const offRoad = offCorridor && !p.finished;
+    const offNow = offRoad || p.missedGate; // cutting past a required gate is handled separately
+    p.offTrackT = offNow ? p.offTrackT + dt : 0;
+    p.breachLeft = offRoad ? Math.max(0, OFF_TRACK_LIMIT - p.offTrackT) : 0;
 
     let warn = '';
     if (!p.finished) {
-      if (offNow || p.offTrackT > 0.25) warn = 'off';
+      if (offNow) warn = 'off';
       else if (p.wrongWayT > 0.6) warn = 'wrong';
     }
     race.wrongWay = warn;
+    race.offRoadLeft = p.breachLeft;
 
     if (!p.finished) {
-      // Off corridor / missed gate: strong drag the moment the car leaves the legal surface, so
-      // cutting across grass, plazas or sidewalks is slow and pointless even before the respawn.
-      if (offNow) {
-        const k = Math.exp(-3.2 * dt);
+      // Light drag on grass, plazas and pavements during the grace window: clearly slower than the
+      // road, yet gentle enough that you can always steer back before the countdown runs out.
+      if (offRoad) {
+        const k = Math.exp(-0.85 * dt);
         p.vx *= k;
         p.vz *= k;
       }
       if (p.offTrackT > OFF_TRACK_LIMIT) {
-        // Smooth snap back to the last valid gate (or the last branch gate passed), facing forward
-        this._respawnPlayer(p, race, 'off');
+        // Grace over: back where the car left the road — or back to the last gate if one was cut
+        if (p.missedGate) this._respawnPlayer(p, race, 'gate');
+        else this._returnToRoad(p, race);
       } else if (p.wrongWayT > 1.5) {
         // Wrong way: slow down, and if the driver keeps going backwards, put them back on track
         const k = Math.exp(-1.2 * dt);
@@ -2161,25 +2147,61 @@ export class GameEngine {
   }
 
   /**
+   * Barrier-breach grace ran out while the car is still off the road: put it back exactly where it
+   * last was on the road (where it crossed the barrier), facing the way it was facing, with all
+   * motion cleared. Pulled slightly inside the carriageway so it never lands on the rail itself.
+   */
+  _returnToRoad(p, race) {
+    const map = this.map;
+    const S = map.samples;
+    const N = S.length;
+    const lr = p.lastRoad;
+    if (!lr || !Number.isFinite(lr.x) || !Number.isFinite(lr.z)) {
+      this._respawnPlayer(p, race, 'off');
+      return;
+    }
+    const idx = clamp(lr.idx | 0, 0, N - 1);
+    const ms = S[idx];
+    let lat = (lr.x - ms.pos.x) * ms.right.x + (lr.z - ms.pos.z) * ms.right.z;
+    const lim = Math.max(0.35, map.wallMargin - 2.6);
+    lat = clamp(lat, -lim, lim);
+    const x = ms.pos.x + ms.right.x * lat;
+    const z = ms.pos.z + ms.right.z * lat;
+    this._respawnPlayer(p, race, 'off', { x, z, heading: lr.heading, idx });
+  }
+
+  /**
    * Auto-respawn: back onto the last gate that was legitimately passed (main-road or shortcut branch
    * gate), or the start/finish line, facing forward along the road/lane. Every other state
    * (velocity, air, ramp, tilt, corridor, tilt counters) is reset so nothing carries over.
    */
-  _respawnPlayer(p, race, reason = 'off') {
+  _respawnPlayer(p, race, reason = 'off', pose = null) {
     const map = this.map;
     const S = map.samples;
     const N = S.length;
     const byId = race.gateById || {};
-    const g = byId[p.lastGateId] || null;
+    const g = pose ? null : (byId[p.lastGateId] || null);
     // For a branch gate, lastGateU is lapBase + gate.uEq (the gate's parallel point on the main road)
-    const uR = Number.isFinite(p.lastGateU) ? p.lastGateU : 0;
-    const idx = ((Math.round(uR) % N) + N) % N;
+    const uR = pose
+      ? (Number.isFinite(p.sampleUnwrapped) ? p.sampleUnwrapped : 0)
+      : (Number.isFinite(p.lastGateU) ? p.lastGateU : 0);
+    const idx = pose ? clamp(pose.idx | 0, 0, N - 1) : ((Math.round(uR) % N) + N) % N;
     const s = S[idx];
-    let x = s.pos.x;
-    let z = s.pos.z;
+    let x = pose ? pose.x : s.pos.x;
+    let z = pose ? pose.z : s.pos.z;
     let tx = g ? g.tx : s.tangent.x;
     let tz = g ? g.tz : s.tangent.z;
-    if (g && g.kind === 'alt') {
+    if (pose) {
+      // Back to where the car last was on the road (barrier-breach grace expired)
+      p.car.group.position.set(x, this._mainSurfaceY(x, z, idx, 3).y + RIDE_H, z);
+      p.heading = pose.heading;
+      p.car.group.rotation.y = p.heading;
+      p.onSc = null;
+      p.scIdx = 0;
+      p.scS = 0;
+      p.scSPrev = 0;
+      p.scLat = 0;
+    } else if (g && g.kind === 'alt') {
       // Respawn on the shortcut lane at the branch gate that was passed last
       x = g.x;
       z = g.z;
@@ -2254,7 +2276,9 @@ export class GameEngine {
     p.missedGate = false;
     p.wrongWayT = 0;
     p.offTrackT = 0;
+    p.breachLeft = 0;
     race.wrongWay = '';
+    race.offRoadLeft = 0;
     race.shake = 0;
     race.camInit = false; // camera follows the car to the respawn point
     if (this.onEvent) this.onEvent({ type: 'respawn', reason });
@@ -3154,6 +3178,7 @@ export class GameEngine {
       hud.wet = p.wet; // 0..1 soaked state while crossing puddles
       hud.crash = p.crashT > 0 ? p.crashT : 0;
       hud.wrongWay = race.wrongWay; // 'wrong' | 'off' | '' — shown as a HUD warning
+      hud.offRoadLeft = race.offRoadLeft || 0; // seconds left in the barrier-breach grace
       hud.health = p.health;
       hud.maxHealth = p.maxHealth;
       hud.wrecked = p.wrecked;

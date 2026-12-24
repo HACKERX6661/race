@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <meta name="theme-color" content="#070b13" />
     <title>Horizon Drive 3D — Savanna &amp; Tokyo WebGL2 Racing</title>
-    <script type="module" crossorigin src="./assets/index-BjOs8rTB.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-Br25nWKZ.css">
+    <script type="module" crossorigin src="./assets/index-C_B84g0Q.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-C68d8M4V.css">
   </head>
   <body>
     <div id="app-shell">
@@ -289,6 +289,13 @@
 
         <aside class="garage-drawer garage-drawer-right glass-panel" aria-label="Customizer">
           <div class="customizer-card">
+            <nav id="garage-section-nav" class="garage-section-nav" aria-label="Customizer sections">
+              <button type="button" data-sec="sec-paint" class="active">Paint</button>
+              <button type="button" data-sec="sec-finish">Finish</button>
+              <button type="button" data-sec="sec-spoiler">Spoiler</button>
+              <button type="button" data-sec="sec-rims">Rims</button>
+              <button type="button" data-sec="sec-tires">Tyres</button>
+            </nav>
             <div class="customizer-head">
               <div>
                 <h3 id="garage-detail-name" class="detail-name">Starter Coupe</h3>
@@ -299,7 +306,7 @@
 
             <div id="garage-detail-stats" class="stat-rows"></div>
 
-            <div class="custom-section">
+            <div class="custom-section" id="sec-paint">
               <div class="custom-section-head">
                 <span class="tiny-label">Paint shop</span>
                 <span class="section-hint">Tap a colour to buy &amp; fit</span>
@@ -316,7 +323,7 @@
               </div>
             </div>
 
-            <div class="custom-section">
+            <div class="custom-section" id="sec-finish">
               <span class="tiny-label">Finish</span>
               <div id="finish-tabs" class="segmented segmented-4">
                 <button type="button" data-finish="metallic">Metallic</button>
@@ -326,7 +333,7 @@
               </div>
             </div>
 
-            <div class="custom-section">
+            <div class="custom-section" id="sec-spoiler">
               <span class="tiny-label">Spoiler</span>
               <div id="spoiler-tabs" class="segmented">
                 <button type="button" data-spoiler="ducktail">Ducktail</button>
@@ -335,12 +342,12 @@
               </div>
             </div>
 
-            <div class="custom-section">
+            <div class="custom-section" id="sec-rims">
               <span class="tiny-label">Rims</span>
               <div id="rim-tabs" class="upgrade-grid" role="group" aria-label="Rim style"></div>
             </div>
 
-            <div class="custom-section">
+            <div class="custom-section" id="sec-tires">
               <span class="tiny-label">Tyres</span>
               <div id="tire-tabs" class="upgrade-grid" role="group" aria-label="Tyre compound"></div>
               <span id="tire-desc" class="upgrade-desc"></span>
