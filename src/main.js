@@ -1502,7 +1502,7 @@ function bindGarage() {
   const tireTabs = $('tire-tabs');
   if (tireTabs) tireTabs.addEventListener('click', pickUpgrade('tire'));
 
-  $('#garage-cam-tabs button').forEach((b) => {
+  $$('#garage-cam-tabs button').forEach((b) => {
     b.addEventListener('click', () => selectGarageShot(Number(b.dataset.shot)));
   });
 
@@ -1510,7 +1510,7 @@ function bindGarage() {
   const secNav = $('garage-section-nav');
   const customizerCard = secNav ? secNav.closest('.customizer-card') : null;
   if (secNav && customizerCard) {
-    const navBtns = $('button[data-sec]', secNav);
+    const navBtns = $$('button[data-sec]', secNav);
     const setNav = (id) => navBtns.forEach((b) => b.classList.toggle('active', b.dataset.sec === id));
     secNav.addEventListener('click', (e) => {
       const btn = e.target && e.target.closest ? e.target.closest('button[data-sec]') : null;
