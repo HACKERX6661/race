@@ -48,7 +48,7 @@ function distToSamples(samples, x, z, stride = 4) {
  * Returns null when no suitable bend exists.
  */
 export function planShortcut(ctx) {
-  const { samples, halfWidth, barrierLat, length, terrainHeight, water, id = 'sc' } = ctx;
+  const { samples, halfWidth, barrierLat, length, terrainHeight, water, id = 'sc', avoidSide = 0 } = ctx;
   const N = samples.length;
   if (!N || N < 60) return null;
   const ds = length / N;
@@ -77,6 +77,8 @@ export function planShortcut(ctx) {
       const midZ = (a.pos.z + b.pos.z) / 2;
       const latMid = (midX - a.pos.x) * a.right.x + (midZ - a.pos.z) * a.right.z;
       const side = latMid >= 0 ? 1 : -1;
+      // sea routes pass avoidSide = 1 (the lagoon side) so detours only open on the outer shoulder
+      if (avoidSide && side === avoidSide) continue;
       if (nearWater(water, midX, midZ, 9)) continue;
       const off = barrierLat + 2.2;
       // Favour compact lanes: lots of time saved through a tight bend, small footprint

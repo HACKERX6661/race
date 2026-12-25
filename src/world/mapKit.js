@@ -314,6 +314,55 @@ function buildWallSafe(samples, opts) {
   }
 }
 
+/**
+ * Tear a section out of a guardrail mesh built by addWall (see buildWall in mapUtils.js).
+ * Every wall row is two vertices (bottom, top) in one position buffer; the rows for the samples
+ * `fromSample..toSample` (inclusive, wrapping around the closed loop) are sunk below the ground
+ * with a jagged, V-shaped profile so the gap reads as ripped metal. The original heights are kept
+ * in mesh.userData.wallBase and the torn rows in mesh.userData.torn, so calling this again is
+ * safe and a row never comes back up. Returns true when at least one new row was torn.
+ */
+export function breakWallSpan(mesh, n, fromSample, toSample, { closed = true, depth = 4.6 } = {}) {
+  const geo = mesh && mesh.geometry;
+  const pos = geo && geo.attributes && geo.attributes.position;
+  if (!pos || !pos.array || !n || toSample < fromSample) return false;
+  const rows = closed ? n + 1 : n;
+  const ud = mesh.userData || (mesh.userData = {});
+  if (!ud.wallBase || ud.wallBase.length !== pos.array.length) {
+    ud.wallBase = Float32Array.from(pos.array);
+    ud.torn = new Float32Array(n);
+    ud.wallDirty = true;
+  }
+  const base = ud.wallBase;
+  const torn = ud.torn;
+  const arr = pos.array;
+  const span = Math.max(1, toSample - fromSample);
+  let any = false;
+  for (let i = fromSample; i <= toSample; i++) {
+    const k = ((i % n) + n) % n;
+    if (k >= rows) continue;
+    if (torn[k] >= 0.999) continue;
+    const t = Math.min(0.96, Math.max(0.04, (i - fromSample) / span));
+    // Jagged tear: deepest in the middle, shallow at the two ends, a little random raggedness
+    const drop = depth * (0.28 + 0.72 * Math.sin(Math.PI * t)) * (0.86 + 0.28 * (((k * 2654435761) >>> 0) / 4294967296));
+    torn[k] = 1;
+    any = true;
+    const rowList = closed && k === 0 ? [0, n] : [k];
+    for (const r of rowList) {
+      if (r >= rows) continue;
+      const bi = (r * 2) * 3;
+      arr[bi + 1] = base[bi + 1] - drop;          // bottom edge dives under the terrain
+      arr[bi + 4] = base[bi + 4] - drop * 1.08;   // top edge follows, slightly further → flat folded-over scrap
+    }
+  }
+  if (any) {
+    pos.needsUpdate = true;
+    if (typeof geo.computeBoundingSphere === 'function') geo.computeBoundingSphere();
+    ud.wallDirty = true;
+  }
+  return any;
+}
+
 // =====================================================================
 // Instancing
 // =====================================================================

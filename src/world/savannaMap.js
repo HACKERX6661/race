@@ -8,6 +8,7 @@ import {
   createCurbTexture,
   createGuardrailTextures,
   createTerrainTextures,
+  createSandTextures,
   createBillboardTexture,
 } from './textures.js';
 import { sampleCurve, buildRibbon, buildWall, smoothstep, seededRandom, disposeObject, framePoint } from './mapUtils.js';
@@ -47,13 +48,15 @@ function makeSkyTexture() {
   const ctx = c.getContext('2d');
 
   const g = ctx.createLinearGradient(0, 0, 0, h);
-  g.addColorStop(0.0, '#1c5fc4');
-  g.addColorStop(0.28, '#3f8be0');
-  g.addColorStop(0.44, '#86bdec');
-  g.addColorStop(0.53, '#d4e8f4');
-  g.addColorStop(0.58, '#f6eedb');
-  g.addColorStop(0.66, '#cfdcb8');
-  g.addColorStop(1.0, '#8fa574');
+  // Golden-hour savanna: deep warm blue up high melting into a dust-orange horizon band
+  g.addColorStop(0.0, '#2b4f8f');
+  g.addColorStop(0.26, '#5b7fae');
+  g.addColorStop(0.42, '#a5a189');
+  g.addColorStop(0.52, '#dfbf86');
+  g.addColorStop(0.58, '#f3cd8c');
+  g.addColorStop(0.64, '#d9a35e');
+  g.addColorStop(0.72, '#b9854a');
+  g.addColorStop(1.0, '#7e5a30');
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, w, h);
 
@@ -165,7 +168,7 @@ export function buildSavannaMap(scene) {
   const { samples, length } = sampleCurve(curve, sampleCount);
 
   // ---------- scene atmosphere ----------
-  scene.fog = new THREE.Fog(0xcfe3f1, 240, 1250);
+  scene.fog = new THREE.Fog(0xe2bd84, 150, 950);
 
   const skyTex = makeSkyTexture();
   const sky = new THREE.Mesh(
@@ -176,10 +179,10 @@ export function buildSavannaMap(scene) {
   root.add(sky);
 
   // ---------- lights ----------
-  const hemi = new THREE.HemisphereLight(0xbfe2ff, 0x76824a, 0.95);
+  const hemi = new THREE.HemisphereLight(0xffe0b0, 0x8f6236, 1.0);
   root.add(hemi);
 
-  const sun = new THREE.DirectionalLight(0xfff0d2, 3.3);
+  const sun = new THREE.DirectionalLight(0xffd49a, 3.6);
   sun.castShadow = true;
   sun.shadow.mapSize.set(2048, 2048);
   sun.shadow.camera.near = 10;
@@ -192,7 +195,7 @@ export function buildSavannaMap(scene) {
   sun.shadow.normalBias = 0.035;
   root.add(sun);
   root.add(sun.target);
-  const SUN_OFFSET = new THREE.Vector3(58, 96, 46);
+  const SUN_OFFSET = new THREE.Vector3(62, 64, 38); // low golden-hour sun for long shadows
 
   // ---------- terrain helpers ----------
   const tmpV = new THREE.Vector3();
@@ -244,7 +247,7 @@ export function buildSavannaMap(scene) {
   const pad = 300;
   minX -= pad; maxX += pad; minZ -= pad; maxZ += pad;
   const segs = 104;
-  const terrainTex = createTerrainTextures({ repeat: [1, 1] });
+  const terrainTex = createSandTextures({ repeat: [1, 1], tone: 'golden' });
   const terrainGeo = new THREE.PlaneGeometry(maxX - minX, maxZ - minZ, segs, segs);
   terrainGeo.rotateX(-Math.PI / 2);
   const tPos = terrainGeo.attributes.position;
@@ -264,7 +267,8 @@ export function buildSavannaMap(scene) {
     map: terrainTex.map,
     roughnessMap: terrainTex.roughnessMap,
     bumpMap: terrainTex.bumpMap,
-    bumpScale: 0.55,
+    bumpScale: 0.9,
+    color: 0xf2dcb4,
     roughness: 1.0,
     metalness: 0.0,
     envMapIntensity: 0.35,
@@ -518,18 +522,18 @@ export function buildSavannaMap(scene) {
 
   // ---------- layered golden grass: instanced tufts + tall crossed blade cards on shoulders and the oasis banks ----------
   const GRASS_PALETTE = {
-    root: [0.2, 0.17, 0.05],
-    mid: [0.42, 0.42, 0.1],
-    tip: [0.84, 0.78, 0.3],
+    root: [0.3, 0.23, 0.09],
+    mid: [0.56, 0.46, 0.18],
+    tip: [0.93, 0.8, 0.42],
     tints: [[1.0, 0.95, 0.66], [1.08, 1.0, 0.64], [0.88, 1.0, 0.72], [1.04, 0.9, 0.6], [0.94, 0.94, 0.8]],
   };
   const grass = addGrassField(root, {
     samples,
     halfWidth: HALF_ROAD,
     terrainHeight,
-    count: 8200,
+    count: 3800,
     seed: 4721,
-    bladeHeight: 1.05,
+    bladeHeight: 0.95,
     roadPad: 2.0,
     lateralMax: 26,
     falloff: 1.4,
@@ -545,9 +549,9 @@ export function buildSavannaMap(scene) {
     samples,
     halfWidth: HALF_ROAD,
     terrainHeight,
-    count: 1900,
+    count: 900,
     seed: 5219,
-    bladeHeight: 1.25,
+    bladeHeight: 1.15,
     cardFrac: 0.52,
     palette: GRASS_PALETTE,
     wind: 1.0,
@@ -562,7 +566,7 @@ export function buildSavannaMap(scene) {
     samples,
     halfWidth: HALF_ROAD,
     terrainHeight,
-    count: 380,
+    count: 160,
     seed: 9143,
     roadPad: 2.6,
     lateralMax: 20,
@@ -593,10 +597,11 @@ export function buildSavannaMap(scene) {
   const pineList = [];
   const treeRng = seededRandom(99173);
 
-  const GOLD = new THREE.Color(0xc9b458);
-  const OLIVE = new THREE.Color(0x8fa03c);
-  const DEEP = new THREE.Color(0x55702c);
-  const DARK = new THREE.Color(0x3c5a2a);
+  // Dry-season foliage: pale gold canopy, dusty olive scrub, brown-grey deadwood
+  const GOLD = new THREE.Color(0xd8b65c);
+  const OLIVE = new THREE.Color(0xa8923f);
+  const DEEP = new THREE.Color(0x8a7434);
+  const DARK = new THREE.Color(0x6b5a2e);
 
   // Hard clearance from the road centreline: asphalt + gravel shoulder + guardrail + canopy footprint.
   const TREE_ROAD_CLEAR = HALF_ROAD + 9.4;
@@ -624,18 +629,18 @@ export function buildSavannaMap(scene) {
   for (let i = 0; i < samples.length; i += 2) {
     const s = samples[i];
     for (const side of [-1, 1]) {
-      // Row 1: set back from the guardrail so canopies frame the road instead of blocking it
-      if (treeRng() < 0.8) {
+      // Row 1: sparse — dry savanna, only a few flat-topped acacias / scrub near the road
+      if (treeRng() < 0.3) {
         const lat = side * (16.5 + treeRng() * 16);
         const x = s.pos.x + s.right.x * lat + (treeRng() - 0.5) * 4;
         const z = s.pos.z + s.right.z * lat + (treeRng() - 0.5) * 4;
         const roll = treeRng();
-        if (roll < 0.38) pushTree(acaciaList, x, z, 0.85 + treeRng() * 0.5, OLIVE, GOLD);
-        else if (roll < 0.8) pushTree(bushList, x, z, 0.8 + treeRng() * 0.6, DEEP, OLIVE);
-        else pushTree(pineList, x, z, 0.8 + treeRng() * 0.5, DARK, DEEP);
+        if (roll < 0.6) pushTree(acaciaList, x, z, 0.85 + treeRng() * 0.5, OLIVE, GOLD);
+        else if (roll < 0.9) pushTree(bushList, x, z, 0.7 + treeRng() * 0.5, DEEP, OLIVE);
+        else pushTree(pineList, x, z, 0.7 + treeRng() * 0.45, DARK, DEEP);
       }
-      // Row 2: further back on the hillsides
-      if (treeRng() < 0.55) {
+      // Row 2: further back on the hillsides — still sparse, so sand stays visible between trees
+      if (treeRng() < 0.26) {
         const lat = side * (36 + treeRng() * 42);
         const x = s.pos.x + s.right.x * lat + (treeRng() - 0.5) * 10;
         const z = s.pos.z + s.right.z * lat + (treeRng() - 0.5) * 10;
@@ -751,6 +756,8 @@ export function buildSavannaMap(scene) {
     shortName: 'SAVANNA',
     tag: 'SAVANNA MOUNTAIN HIGHWAY · DAYLIGHT',
     isNight: false,
+    dustiness: 1.8,
+    dust: [0xe8cf9c, 0xb08a56],
     curve,
     length,
     samples,

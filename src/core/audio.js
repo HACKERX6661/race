@@ -279,4 +279,129 @@ export class GameAudio {
       // never let an audio glitch break the race
     }
   }
+  /** Turbo spool: rising wastegate whine + jet roar (fired when Shift engages the boost). */
+  playBoost() {
+    if (!this.unlocked || !this.ctx || !this.enabled) return;
+    try {
+      const t = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(170, t);
+      osc.frequency.exponentialRampToValueAtTime(960, t + 0.5);
+      osc.frequency.exponentialRampToValueAtTime(1450, t + 1.4);
+      const lp = this.ctx.createBiquadFilter();
+      lp.type = 'bandpass'; lp.Q.value = 2.2;
+      lp.frequency.setValueAtTime(380, t);
+      lp.frequency.exponentialRampToValueAtTime(2600, t + 0.6);
+      const og = this.ctx.createGain();
+      og.gain.setValueAtTime(0.0001, t);
+      og.gain.linearRampToValueAtTime(0.12, t + 0.12);
+      og.gain.exponentialRampToValueAtTime(0.001, t + 1.5);
+      osc.connect(lp); lp.connect(og); og.connect(this.master);
+      osc.start(t); osc.stop(t + 1.55);
+
+      const dur = 1.6;
+      const len = Math.floor(this.ctx.sampleRate * dur);
+      const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 1.6);
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass'; bp.Q.value = 0.6;
+      bp.frequency.setValueAtTime(500, t);
+      bp.frequency.exponentialRampToValueAtTime(2400, t + 0.45);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(0.26, t + 0.1);
+      g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      src.connect(bp); bp.connect(g); g.connect(this.master);
+      src.start(t);
+    } catch { /* ignore audio automation errors */ }
+  }
+
+  /** Blow-off valve: short high-pressure hiss when the throttle lifts at boost. */
+  playBlowoff(pressure = 0.8) {
+    if (!this.unlocked || !this.ctx || !this.enabled) return;
+    try {
+      const t = this.ctx.currentTime;
+      const k = Math.max(0.3, Math.min(1, pressure));
+      const dur = 0.22 + 0.25 * k;
+      const len = Math.floor(this.ctx.sampleRate * dur);
+      const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.2);
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass'; bp.Q.value = 1.1;
+      bp.frequency.setValueAtTime(5200 + 1800 * k, t);
+      bp.frequency.exponentialRampToValueAtTime(1800, t + dur);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(0.06 + 0.2 * k, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      src.connect(bp); bp.connect(g); g.connect(this.master);
+      src.start(t);
+    } catch { /* ignore audio automation errors */ }
+  }
+
+  /** Exhaust backfire: sharp crack + low pop when lifting off the boost at high pressure. */
+  playBackfire() {
+    if (!this.unlocked || !this.ctx || !this.enabled) return;
+    try {
+      const t = this.ctx.currentTime;
+      const dur = 0.14;
+      const len = Math.floor(this.ctx.sampleRate * dur);
+      const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 4);
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass'; bp.Q.value = 0.8;
+      bp.frequency.setValueAtTime(1500, t);
+      bp.frequency.exponentialRampToValueAtTime(380, t + dur);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.42, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      src.connect(bp); bp.connect(g); g.connect(this.master);
+      src.start(t);
+
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(110, t);
+      osc.frequency.exponentialRampToValueAtTime(42, t + 0.16);
+      const og = this.ctx.createGain();
+      og.gain.setValueAtTime(0.34, t);
+      og.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+      osc.connect(og); og.connect(this.master);
+      osc.start(t); osc.stop(t + 0.2);
+    } catch { /* ignore */ }
+  }
+
+  /** Canister pickup chime. kind: 'yellow' (nitro fuel) | 'blue' (free boost) | 'purple' (overcharge). */
+  playPickup(kind = 'yellow') {
+    if (!this.unlocked || !this.ctx || !this.enabled) return;
+    try {
+      const t0 = this.ctx.currentTime;
+      const notes = kind === 'purple' ? [523.25, 659.25, 783.99, 1046.5]
+        : kind === 'blue' ? [440, 659.25, 880]
+          : [659.25, 987.77];
+      const step = kind === 'purple' ? 0.065 : 0.08;
+      notes.forEach((f, i) => {
+        const t = t0 + i * step;
+        const osc = this.ctx.createOscillator();
+        osc.type = kind === 'purple' ? 'square' : 'triangle';
+        osc.frequency.setValueAtTime(f, t);
+        const g = this.ctx.createGain();
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.linearRampToValueAtTime(kind === 'purple' ? 0.1 : 0.16, t + 0.012);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.26);
+        osc.connect(g); g.connect(this.master);
+        osc.start(t); osc.stop(t + 0.3);
+      });
+    } catch { /* ignore */ }
+  }
+
 }

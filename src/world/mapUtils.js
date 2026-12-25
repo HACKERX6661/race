@@ -168,6 +168,7 @@ export function disposeObject(root) {
       for (const k of ['map', 'roughnessMap', 'bumpMap', 'emissiveMap', 'normalMap', 'alphaMap']) {
         if (m[k] && !seenTex.has(m[k])) {
           seenTex.add(m[k]);
+          if (m[k].userData && m[k].userData.keep) continue; // shared across maps — stays uploaded
           m[k].dispose();
         }
       }

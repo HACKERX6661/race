@@ -15,9 +15,14 @@ import { buildTokyoMap } from '../world/tokyoMap.js';
 import { buildForestMap } from '../world/forestMap.js';
 import { buildTownMap } from '../world/townMap.js';
 import { buildCoastMap } from '../world/coastMap.js';
+import { buildGeneratedMap } from '../world/genMap.js';
+import { isGeneratedMap, getMapDesc } from '../world/mapCatalog.js';
 import { buildStunts } from '../world/stunts.js';
-import { applyWeather, pickWeather } from '../world/weather.js';
+import { applyWeather, pickWeather, WEATHER_IDS } from '../world/weather.js';
 import { createDayCycle } from '../world/dayCycle.js';
+import { PickupField, PICKUP_KINDS } from '../world/pickups.js';
+import { BroadcastHeli } from '../world/heli.js';
+import { RaceFilm } from './raceFilm.js';
 import { TIRES, getBotLevel } from '../core/catalog.js';
 
 const MAP_BUILDERS = {
@@ -43,6 +48,10 @@ const GARAGE_SHOTS = [
 
 const _tmpV1 = new THREE.Vector3();
 const _tmpV2 = new THREE.Vector3();
+const _tmpV3 = new THREE.Vector3();
+const _hPos = new THREE.Vector3();
+const _hFocus = new THREE.Vector3();
+const _hCam = new THREE.Vector3();
 
 // ---- Vertical safety & air physics (hard limits shared by player, AI and remote cars) ----
 const GRAVITY = 23.5;              // m/s² downward while airborne
@@ -52,8 +61,27 @@ const MAX_CAR_RISE = 12;           // beyond groundY + this a car is snapped bac
 const MAX_TILT = 1.1;              // |pitch| or |roll| above this (rad) → car is reset / respawned
 const RIDE_H = 0.03;               // wheel contact height above the road surface
 const OFF_TRACK_LIMIT = 3.0;       // barrier-breach grace: seconds off-road before the car is put back on the road
+const RAIL_EXCESS = 1.02;          // metres past wallMargin where the guardrail ribbon stands (1.05 gen maps, 1.0 handcrafted)
+const RAIL_SMASH_SPEED = 3.0;      // outward speed (m/s) needed to tear the guardrail open — slower hits just bounce
+const RAIL_SMASH_SPAN = 3;         // samples torn out on each side of the impact point (wide, clearly visible gap)
+const CAR_HIT_R = 0.95;            // car collision radius used against solid off-road scenery (trees, rocks, walls)
+const TERRAIN_EDGE = 0.6;          // metres past the barrier line before the car rides on the terrain instead of the road
+const TERRAIN_MAX_SLOPE = 0.7;     // steepest terrain rise (rise / distance) the car can drive up off-road (~35°)
+const TERRAIN_LEDGE = 0.3;         // small steps up to this height (kerbs, rocks, pond banks) are always climbable
+const MISSED_GATE_LIMIT = 6.0;     // seconds a driver may keep going forward past a missed checkpoint before being put back at it (reversing resets this)
+// ---- Start grid / launch anti-pileup ----
+const LAUNCH_GHOST = 1.6;          // seconds after GO where car-to-car contact is disabled
+const AI_LAUNCH_RAMP = 2.2;        // seconds for a bot to ramp from 0 to race pace after its launch delay
+const GRID_GAP_M = 7.5;            // metres between the two grid rows
+const GRID_LANE = 1.6;             // metres either side of the centreline for grid slots
+// ---- Free-look camera (right mouse button) ----
+const FREELOOK_YAW_LIMIT = Math.PI * 0.98;
+const FREELOOK_PITCH_MIN = -0.22;
+const FREELOOK_PITCH_MAX = 0.95;
 const MAX_HEALTH = 100;            // car damage points — reaching 0 wrecks the car and restarts the level
 const COUNTDOWN_SECONDS = 3;       // pre-race countdown (car showcase orbit, inputs locked)
+// Post-finish cinematic: how long the multi-angle cut sequence runs before the results panel opens.
+export const FINISH_CINE_SECONDS = 7.4;
 const SC_TUBE_PAD = 1.6;           // forgiveness around a shortcut lane before it counts as off-track
 // ---- Solid track borders: the car's bounding box can never leave the corridor ----
 const CAR_HALF_W = 1.0;            // car bounding box half-width (m)
@@ -97,11 +125,14 @@ export class GameEngine {
     this.stunts = null; // ramps + breakables + shortcut runtime for the current race
     this.weatherFx = null; // active weather handle (fog/lights/rain)
     this.dayCycle = null; // sun/moon orbit + sky wash layered on top of the weather
+    this.freeLook = { active: false, yaw: 0, pitch: 0.14 }; // right-mouse orbit camera in a race
     // Developer-mode cheats (all off by default; toggled from the dev panel in main.js)
     this.devInvincible = false; // ignore all damage
     this.devSpeedMul = 1; // player top-speed multiplier
     this.devFreezeBots = false; // rivals hold still
     this.envMaps = {};
+    this._shaderKeep = []; // route materials kept alive so their compiled GPU programs stay cached
+
     this.audio = null; // set by main
 
     // menu attract state
@@ -490,7 +521,60 @@ export class GameEngine {
     }
   }
 
+  /** Mid-race weather change: swap the weather effect for the next one in the race's sequence and
+   *  rebuild the day/night cycle on top of it at the same time of day (so the clock never jumps). */
+  _cycleWeather() {
+    const race = this.race;
+    if (!race || !race.weatherSeq || race.weatherSeq.length < 2 || !this.map) return;
+    const hour = this.dayCycle ? this.dayCycle.hour : null;
+    const prev = race.weatherSeq[(race.weatherIdx || 0) % race.weatherSeq.length];
+    const idx = ((race.weatherIdx || 0) + 1) % race.weatherSeq.length;
+    const id = race.weatherSeq[idx];
+    const build = (wid) => {
+      this._disposeWeather();
+      this.weatherFx = applyWeather(this.scene, this.map, wid);
+      this.dayCycle = createDayCycle(this.scene, this.map, { weather: wid, startHour: hour });
+    };
+    try {
+      build(id);
+    } catch (err) {
+      // Never leave the race without its weather layer: roll back to the weather that was active
+      // before and try the next change a little later.
+      console.warn('[weather] change failed — keeping the previous weather', err);
+      try { build(prev); } catch (err2) {
+        console.warn('[weather] rollback failed', err2);
+        try { this._disposeWeather(); } catch { /* already gone */ }
+      }
+      race.weatherT = 0;
+      race.weatherNext = 12 + Math.random() * 8;
+      return;
+    }
+    race.weatherIdx = idx;
+    race.weather = { id, name: this.weatherFx.name, short: this.weatherFx.short };
+    race.weatherExposure = this.weatherFx.exposure;
+    race.weatherT = 0;
+    race.weatherNext = 32 + Math.random() * 18;
+    if (this.onEvent) this.onEvent({ type: 'weather', id, name: this.weatherFx.name, short: this.weatherFx.short });
+  }
+
+  /** Remove race-only props (canisters, chopper) — called whenever the map/race is torn down. */
+  _disposeRaceProps() {
+    if (this.raceFilm) {
+      try { this.raceFilm.dispose(); } catch { /* already gone */ }
+      this.raceFilm = null;
+    }
+    if (this.pickups) {
+      try { this.pickups.dispose(); } catch { /* already gone */ }
+      this.pickups = null;
+    }
+    if (this.heli) {
+      try { this.heli.dispose(); } catch { /* already gone */ }
+      this.heli = null;
+    }
+  }
+
   _disposeMap() {
+    this._disposeRaceProps();
     this._disposeStunts();
     this._disposeWeather();
     if (this.map) {
@@ -525,12 +609,14 @@ export class GameEngine {
 
   /** Ensure the active driving/menu scene hosts the requested map. */
   loadMap(mapId) {
-    const id = MAP_BUILDERS[mapId] ? mapId : 'savanna';
+    // Five handcrafted maps keep their bespoke builders; every other catalog id builds from the
+    // shared generated-route builder (src/world/genMap.js). Unknown ids still fall back to savanna.
+    const id = MAP_BUILDERS[mapId] ? mapId : isGeneratedMap(mapId) ? mapId : 'savanna';
     if (this.map && this.mapId === id) return;
     this._disposeMap();
     this.mapId = id;
     try {
-      this.map = MAP_BUILDERS[id](this.scene);
+      this.map = MAP_BUILDERS[id] ? MAP_BUILDERS[id](this.scene) : buildGeneratedMap(this.scene, id);
     } catch (err) {
       console.error('[map] build failed', err);
       this.map = null;
@@ -575,7 +661,8 @@ export class GameEngine {
     this.onlineMode = false;
     this.menuCarSpec = carSpec;
     this.menuLook = { ...look };
-    // Race-only layers (weather particles, stunts) never leak into the menu
+    // Race-only layers (weather particles, stunts, canisters, chopper, film) never leak into the menu
+    this._disposeRaceProps();
     this._disposeStunts();
     this._disposeWeather();
     this.renderer.toneMappingExposure = 1.0;
@@ -604,39 +691,49 @@ export class GameEngine {
     this.scene.add(this.attractCar.group);
   }
 
+  // Menu showcase: the player's car is parked on the start grid of the selected route and the camera
+  // sweeps a slow product-shot orbit around it. The orbit is an ellipse laid along the road frame
+  // (lateral amplitude is clamped well inside the carriageway), so the camera can NEVER wander into
+  // a hillside, wall or building — the old free-circle orbit at 8.4 m was what produced the
+  // "cobblestone wall" when it clipped into generated terrain.
   _updateMenu(dt, time) {
     const map = this.map;
     if (!map || !this.attractCar) return;
-    const speed = 21;
-    this.attractT = (this.attractT + (speed * dt) / map.length) % 1;
-    const t = this.attractT;
+    const pose = map.startPose ? map.startPose() : null;
+    const t = pose ? 0.004 : 0;
     const tan = map.curve.getTangentAt(t).normalize();
-    const pos = map.curve.getPointAt(t);
-    const yaw = headingFromTangent(tan);
+    const pos = pose && pose.pos ? pose.pos : map.curve.getPointAt(t);
+    const yaw = pose && typeof pose.yaw === 'number' ? pose.yaw : headingFromTangent(tan);
+    // Right vector of the road frame at the start line
+    const rx = -tan.z, rz = tan.x;
+
     const car = this.attractCar;
-    car.group.position.set(pos.x, pos.y + 0.02, pos.z);
-    car.group.rotation.y = yaw;
+    const g = car.group;
+    g.position.set(pos.x, pos.y + 0.02, pos.z);
+    g.rotation.set(0, yaw, 0);
+    g.visible = true;
+    car.setSteer(Math.sin(time * 0.35) * 0.16);
 
-    // Gentle cornering animation
-    const ahead = map.curve.getTangentAt((t + 0.012) % 1).normalize();
-    const yawAhead = headingFromTangent(ahead);
-    let dy = yawAhead - yaw;
-    while (dy > Math.PI) dy -= Math.PI * 2;
-    while (dy < -Math.PI) dy += Math.PI * 2;
-    car.setSteer(clamp(dy * 9, -0.5, 0.5));
-    car.update(dt, { speed, roll: clamp(dy * -1.6, -0.06, 0.06), pitch: 0 });
+    // Parked car with a gentle idle breathe instead of driving away from the camera
+    car.update(dt, { speed: 0, braking: false, boosting: false, roll: 0, pitch: 0 });
 
-    // Cinematic low tracking camera
-    const ang = time * 0.17 + 0.6;
-    const radius = 8.4 + Math.sin(time * 0.11) * 1.2;
-    const height = 2.0 + Math.sin(time * 0.19) * 0.5;
-    const cx = pos.x + Math.cos(ang) * radius + tan.x * 1.8;
-    const cz = pos.z + Math.sin(ang) * radius + tan.z * 1.8;
-    const camPos = new THREE.Vector3(cx, pos.y + height, cz);
-    this.camera.position.lerp(camPos, 1 - Math.exp(-dt * 3.2));
-    const look = new THREE.Vector3(pos.x + tan.x * 0.8, pos.y + 0.85, pos.z + tan.z * 0.8);
-    this.camera.lookAt(look);
-    this.camera.fov = damp(this.camera.fov, 46, 3, dt);
+    // Showcase orbit: ellipse around the car, elongated along the road, clamped inside the corridor
+    const half = map.halfWidth || 7.6;
+    const latMax = Math.max(1.8, Math.min(4.0, half - 2.6));
+    const lonAmp = 5.0;
+    const ang = time * 0.22 + 0.9;
+    const lat = Math.sin(ang) * latMax;
+    const lon = Math.cos(ang) * lonAmp;
+    const height = 1.25 + 0.6 * (0.5 + 0.5 * Math.sin(time * 0.17 + 0.5));
+    _tmpV1.set(
+      pos.x + rx * lat + tan.x * lon,
+      pos.y + height,
+      pos.z + rz * lat + tan.z * lon,
+    );
+    this.camera.position.lerp(_tmpV1, 1 - Math.exp(-dt * 3.6));
+    _tmpV2.set(pos.x, pos.y + 0.72, pos.z);
+    this.camera.lookAt(_tmpV2);
+    this.camera.fov = damp(this.camera.fov, 42, 3, dt);
     this.camera.updateProjectionMatrix();
   }
 
@@ -648,6 +745,7 @@ export class GameEngine {
     this.mode = 'garage';
     this.paused = false;
     this.race = null;
+    this._disposeRaceProps(); // the chopper and canisters belong to the race, not the garage
     this._setGarageCar(carSpec, look);
     if (!this.garageScene.environment) {
       this.garageScene.environment = this._getEnv('garage');
@@ -756,6 +854,19 @@ export class GameEngine {
     this.weatherFx = applyWeather(this.scene, this.map, weather || pickWeather());
     // Day/night cycle layered on top of the weather: every race rolls through sunset → night → sunrise
     this.dayCycle = createDayCycle(this.scene, this.map, { weather: this.weatherFx.id });
+    // Weather sequence for this race: the rolled weather first, then two other weathers from the
+    // route's pool in random order — the weather changes while driving (see _cycleWeather).
+    this._weatherSeq = (() => {
+      const base = this.weatherFx.id;
+      const d = getMapDesc(mapId) || null;
+      let pool = d && Array.isArray(d.weathers) && d.weathers.length ? d.weathers.slice() : ['clear', 'golden', 'overcast', 'fog', 'rain'];
+      pool = pool.filter((w) => w !== base);
+      for (let i = pool.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const t = pool[i]; pool[i] = pool[j]; pool[j] = t;
+      }
+      return [base, ...pool.slice(0, Math.min(2, pool.length))];
+    })();
 
     // Remove menu car
     if (this.attractCar) {
@@ -813,6 +924,13 @@ export class GameEngine {
       handbrake: false,
       boosting: false,
       nitro: 0.65,
+      spool: 0,          // turbo boost pressure 0..1 (spools with exhaust flow, blows off on lift)
+      boostBar: 0,       // turbo gauge pressure in bar (0 when off) — realistic spool readout
+      boostK: 0,         // effective boost strength this frame (0 when not boosting) — drives VFX/FOV
+      freeBoostT: 0,     // blue canister: free turbo seconds
+      overchargeT: 0,    // purple canister: overcharged turbo seconds
+      backfireT: 0,      // exhaust backfire pop window after lifting off boost
+      turboWasEngaged: false,
       speed: 0,
       vForward: 0,
       vLateral: 0,
@@ -829,6 +947,7 @@ export class GameEngine {
       cpIndex: 0, // gates passed so far in the current lap (0 .. gateCount-1)
       lapBase: 0, // unwrapped coordinate where the current lap started
       missedGate: false,
+      missedT: 0, // seconds spent still driving forward past a missed checkpoint (reversing resets it)
       wrongWayT: 0,
       offTrackT: 0,
       breachLeft: 0, // seconds left in the barrier-breach grace while off-road
@@ -884,12 +1003,21 @@ export class GameEngine {
       latMain: 0,
       corridorExcess: -1,
     };
-    car.group.position.set(startPos.x, startPos.y + 0.03, startPos.z);
+    // Start grid: two columns × two rows. The player lines up rear-left; the bots fill the other slots
+    // so nobody overlaps at lights-out (see the rival grid slots below).
+    // Right vector matches the map samples: right = tangent × up = (-tz, tx). The player is the
+    // rear-LEFT slot (-GRID_LANE) and bot #2 is the rear-RIGHT slot (+GRID_LANE) beside them.
+    const gridRightX = -startTan.z;
+    const gridRightZ = startTan.x;
+    const pStartX = startPos.x + gridRightX * -GRID_LANE;
+    const pStartZ = startPos.z + gridRightZ * -GRID_LANE;
+    car.group.position.set(pStartX, startPos.y + 0.03, pStartZ);
     car.group.rotation.y = yaw0;
-    player.lastRoad = { x: startPos.x, z: startPos.z, heading: yaw0, idx: player.sampleIdx };
+    player.lastRoad = { x: pStartX, z: pStartZ, heading: yaw0, idx: player.sampleIdx };
 
     // Rivals
     const isOnline = !!online;
+    const gapT = Math.min(0.02, GRID_GAP_M / Math.max(1, map.length));
     const rivalCount = isOnline ? 2 : 3;
     const botLevel = getBotLevel(botDifficulty);
     const rivals = [];
@@ -900,26 +1028,34 @@ export class GameEngine {
       const paint = AI_PAINTS[(i + 2) % AI_PAINTS.length];
       const rv = new CarVisual(style, { paint, finish: 'metallic', spoiler: style === 'rally' || style === 'gt3' ? 'swan' : 'gt', rims: 'stock' }, { headlightsOn: true, noGLB: true });
       this.scene.add(rv.group);
+      // Staggered grid slots (fraction of a lap ahead/behind the start line, lateral lane):
+      // bots 0 & 1 share the front row; bot 2 sits beside the player on the rear row.
+      const gridSlots = [
+        { dt: gapT, lane: GRID_LANE },
+        { dt: gapT, lane: -GRID_LANE },
+        { dt: 0, lane: GRID_LANE },
+      ];
+      const slot = gridSlots[i % gridSlots.length];
       const r = {
         car: rv,
         name: AI_NAMES[idx],
         style,
         paint,
-        t: startT - 0.006 * (i + 1),
+        t: startT + slot.dt,
         speed: 0,
         baseSpeed: player.maxSpeed * (botLevel.speed + i * botLevel.spread + Math.random() * 0.025),
         bot: botLevel, // difficulty profile used by _updateRivals
-        lane: [-3.2, 3.0, -0.4][i % 3],
+        lane: slot.lane,
+        gridLane: slot.lane,
         phase: Math.random() * Math.PI * 2,
-        lap: -1,
-        raceDist: -0.006 * (i + 1) * map.length,
+        lap: 0,
+        raceDist: (startT + slot.dt) * map.length,
+        launchDelay: (0.08 + i * 0.16) * (botLevel.launch || 1), // staggered bot launch — no frame-1 pile-up (Easy reacts slower)
         finished: false,
         finishTime: null,
         steer: 0,
         smokeTimer: 0,
       };
-      // normalize negative t into [0,1) with lap -1
-      if (r.t < 0) { r.t += 1; }
       rivals.push(r);
     }
 
@@ -945,6 +1081,10 @@ export class GameEngine {
       flexAngle: 0,
       weather: { id: this.weatherFx.id, name: this.weatherFx.name, short: this.weatherFx.short },
       weatherExposure: this.weatherFx.exposure,
+      weatherSeq: this._weatherSeq || [this.weatherFx.id],
+      weatherIdx: 0,
+      weatherT: 0,
+      weatherNext: 30 + Math.random() * 16,
       tod: this.dayCycle ? { hour: this.dayCycle.hour, clock: this.dayCycle.clock, label: this.dayCycle.label, dark: this.dayCycle.dark } : null,
       breakables: this.stunts.breakables,
       eventsFired: { half: false, finalLap: false },
@@ -961,10 +1101,31 @@ export class GameEngine {
       gateN: gateSet.N,
       gateCount: gateSet.M, // number of main-road gates (kept for HUD/compat)
       gateBranches: gateSet.branches,
+      ghostT: LAUNCH_GHOST, // launch ghosting: no car-to-car contact for the first moments after GO
+      launchT: 0, // seconds since GO (drives the bot launch ramp)
       wrongWay: '', // 'wrong' | 'off' | '' — shown as the HUD route warning
       shortcuts: this.stunts.shortcuts,
       ramps: (map.ramps || []).concat(this.stunts.ramps),
     };
+
+    // Track canisters along the route spline + the broadcast helicopter that films the race.
+    this._disposeRaceProps();
+    try { this.pickups = new PickupField(this.scene, map); } catch (err) { console.warn('[pickups] init failed', err); this.pickups = null; }
+    try { this.heli = new BroadcastHeli(this.scene); } catch (err) { console.warn('[heli] init failed', err); this.heli = null; }
+    this.race.pickups = this.pickups;
+    // Broadcast chopper: the helicopter is the film camera, not a prop in the player's view. Its
+    // model stays hidden for the whole race (see _tickHeli) — the film is rendered off-screen.
+    this.race.heli = { chopper: this.heli };
+    // Race film: a multi-angle broadcast of the whole race with slow-motion instant replays of
+    // crashes; hands a video clip to main.js at the end. Never fatal for the race: a failure just
+    // means no film.
+    try {
+      this.raceFilm = new RaceFilm(this, { onDone: (info) => { if (this.onEvent) this.onEvent({ type: 'film', ...info }); } });
+      if (!this.raceFilm.begin(this.map, this.race)) { this.raceFilm.dispose(); this.raceFilm = null; }
+    } catch (err) {
+      console.warn('[film] unavailable', err);
+      this.raceFilm = null;
+    }
     // Ordered gate state at the start line: next allowed gates are those after MM (M1, plus the
     // first branch gate if a shortcut fork sits right after the line — normally just ['M1']).
     const lineId = `M${gateSet.M}`;
@@ -1092,14 +1253,42 @@ export class GameEngine {
     return this._mainSurfaceY(x, z, cor.mi, 6).y;
   }
 
-  /** Ground Y a player car should rest on: the shortcut lane when on one, else the road. */
+  /** Terrain elevation at (x, z) in metres, or null when the map exposes no height field. */
+  _terrainY(x, z) {
+    const th = this.map && this.map.terrainHeight;
+    if (typeof th !== 'function') return null;
+    let y;
+    try { y = th(x, z); } catch (err) { return null; }
+    return Number.isFinite(y) ? y : null;
+  }
+
+  /** How far (x, z) lies beyond the main road's barrier line (metres; negative = on the road). */
+  _mainExcessAt(x, z, hint = 0) {
+    const S = this.map.samples;
+    if (!S || !S.length) return -1;
+    const ms = S[this._nearestSampleIndex({ x, z }, hint, 8)];
+    const lat = (x - ms.pos.x) * ms.right.x + (z - ms.pos.z) * ms.right.z;
+    return Math.abs(lat) - (this.map.wallMargin ?? 0);
+  }
+
+  /**
+   * Ground Y a player car should rest on: the shortcut lane when on one, the road on the
+   * carriageway, and the real terrain once the car is properly off the road (hills, banks,
+   * shoulders). Only when the car's centre is more than TERRAIN_EDGE metres past the barrier line
+   * does the terrain take over, so the road edge behaves like a kerb lip instead of a wall.
+   */
   _playerGroundY(p) {
     const pos = p.car.group.position;
     if (p.onSc) {
       const sc = this._shortcutById(p.onSc);
       if (sc && sc.samples && sc.samples.length > 1) return this._shortcutSurfaceY(sc, pos.x, pos.z, p.scIdx);
     }
-    return this._mainSurfaceY(pos.x, pos.z, p.sampleIdx, 14).y;
+    const roadY = this._mainSurfaceY(pos.x, pos.z, p.sampleIdx, 14).y;
+    if ((p.corridorExcess ?? -1) > TERRAIN_EDGE) {
+      const ty = this._terrainY(pos.x, pos.z);
+      if (ty != null) return ty;
+    }
+    return roadY;
   }
 
   /**
@@ -1416,6 +1605,7 @@ export class GameEngine {
       race.shake = Math.max(race.shake, 0.35 + 0.85 * impact);
       this._spawnCrashDebris(cx, cy, cz, impact, fx * fSign, fz * fSign);
       if (this.onEvent) this.onEvent({ type: 'crash', cause: 'wall', intensity: impact, side: fSign, x: cx, z: cz });
+      this._filmEvent({ type: 'crash', cause: 'wall', intensity: impact, x: cx, z: cz });
     } else {
       // Light scrape along the border: scrub speed in proportion to the penetration and throw
       // sparks along the contact line (rate-limited by p.scrapeT so sub-steps never double up).
@@ -1443,13 +1633,211 @@ export class GameEngine {
    * OFF_TRACK_LIMIT seconds (see _updateCheckpoints): hit one and the car simply drives through
    * it, with the on-screen countdown showing how long it has before it is put back on the road.
    */
+  /**
+   * Signed position relative to the road corridor: how far outside the barrier line the point is
+   * (`ex`), which side (+1 = right of the road, -1 = left), the nearest sample and its index.
+   */
+  _railInfo(x, z, hint = 0) {
+    const S = this.map.samples;
+    if (!S || !S.length) return null;
+    const idx = this._nearestSampleIndex({ x, z }, hint, 8);
+    const ms = S[idx];
+    const lat = (x - ms.pos.x) * ms.right.x + (z - ms.pos.z) * ms.right.z;
+    return { idx, ms, lat, ex: Math.abs(lat) - (this.map.wallMargin ?? 0), side: lat >= 0 ? 1 : -1 };
+  }
+
+  /** Metal scrap + sparks + dust when a guardrail section is torn open. */
+  _spawnBarrierDebris(x, y, z, dirX, dirZ, color = 0x8c96a3, speed = 10) {
+    try {
+      const cast = speed * 0.13;
+      // Dust cloud and sparks at the impact point
+      const n = 10 + Math.round(cast * 4);
+      for (let i = 0; i < n; i++) {
+        const spark = i % 2 === 0;
+        const along = (Math.random() - 0.5) * 2.4;
+        _tmpV1.set(x + (Math.random() - 0.5) * 0.5, y + 0.35 + Math.random() * 0.5, z + (Math.random() - 0.5) * 0.5);
+        _tmpV2.set(
+          dirX * (1 + Math.random() * 3.5) + (Math.random() - 0.5) * 4.5 + along * dirZ,
+          1.4 + Math.random() * 3.4,
+          dirZ * (1 + Math.random() * 3.5) + (Math.random() - 0.5) * 4.5 - along * dirX,
+        );
+        this._spawnSmoke(_tmpV1, _tmpV2, spark
+          ? { color: 0xffc15a, size: 0.26 + Math.random() * 0.24, grow: 1.5, life: 0.26 + Math.random() * 0.22, opacity: 0.95, gravity: -7.5, drag: 1.1 }
+          : { color: 0xb9b2a6, size: 0.7 + Math.random() * 0.5, grow: 3.4, life: 0.75 + Math.random() * 0.45, opacity: 0.42, gravity: -0.4, drag: 2.0 });
+      }
+      // Paint-coloured chunks of the torn rail flying off on both sides of the car
+      const chunks = 7 + Math.round(cast * 3);
+      for (let i = 0; i < chunks; i++) {
+        const s = (Math.random() - 0.5) * 3.2;
+        _tmpV1.set(x + dirX * 0.2 * (Math.random() - 0.5), y + 0.3 + Math.random() * 0.7, z + dirZ * 0.2 * (Math.random() - 0.5));
+        _tmpV2.set(
+          dirX * (1.5 + Math.random() * 4.5) + dirZ * s + (Math.random() - 0.5) * 2,
+          2.2 + Math.random() * 3.6,
+          dirZ * (1.5 + Math.random() * 4.5) - dirX * s + (Math.random() - 0.5) * 2,
+        );
+        this._spawnSmoke(_tmpV1, _tmpV2, {
+          color, size: 0.34 + Math.random() * 0.3, grow: 0.55, life: 0.7 + Math.random() * 0.3, opacity: 0.96,
+          gravity: -11, drag: 0.7, rotVel: (Math.random() - 0.5) * 14,
+        });
+      }
+    } catch { /* cosmetic only */ }
+  }
+
   _moveWithBorder(p, race, dt) {
+    if (p.railSmashCool > 0) p.railSmashCool = Math.max(0, p.railSmashCool - dt);
     // Barriers are breachable: during the off-road grace window (OFF_TRACK_LIMIT) the car keeps
     // driving wherever it points — across the rail, onto grass, plazas or sand. The track corridor
     // is only used to measure how far outside the road the car is (see _updateCheckpoints).
+    // Off the road the terrain is solid: a hillside that rises too steeply for the car in one step
+    // is a wall. The move is refused, the velocity into the slope is removed (the tangent part
+    // keeps sliding along it) and the car gets a light shake — no damage, no teleport.
     const g = p.car.group.position;
-    g.x += p.vx * dt;
-    g.z += p.vz * dt;
+    const ox = g.x;
+    const oz = g.z;
+    let nx = ox + p.vx * dt;
+    let nz = oz + p.vz * dt;
+    if (dt > 0 && !p.onSc) {
+      const exNew = this._mainExcessAt(nx, nz, p.sampleIdx);
+      if (exNew > TERRAIN_EDGE) {
+        const tNew = this._terrainY(nx, nz);
+        const tCur = this._terrainY(ox, oz);
+        if (tNew != null && tCur != null) {
+          const step = Math.hypot(nx - ox, nz - oz);
+          // Where the wheels effectively are: the ground when rolling, the flight height in the air
+          const base = Math.max(tCur, g.y - RIDE_H);
+          const rise = tNew - base;
+          if (step > 1e-4 && rise > TERRAIN_LEDGE + step * TERRAIN_MAX_SLOPE) {
+            // Solid slope: stay put, slide along the contour, bounce a little
+            const e = 0.6;
+            const gx = (this._terrainY(nx + e, nz) ?? tNew) - (this._terrainY(nx - e, nz) ?? tNew);
+            const gz = (this._terrainY(nx, nz + e) ?? tNew) - (this._terrainY(nx, nz - e) ?? tNew);
+            const gl = Math.hypot(gx, gz) || 1;
+            const ux = gx / gl;
+            const uz = gz / gl;
+            const vn = p.vx * ux + p.vz * uz; // speed into the hill
+            if (vn > 0) {
+              const keep = 1.0;
+              p.vx -= ux * vn * keep;
+              p.vz -= uz * vn * keep;
+            }
+            // Never pick up speed from the impact: the slide along the slope is damped
+            p.vx *= 0.94;
+            p.vz *= 0.94;
+            if (race && vn > 2) race.shake = Math.max(race.shake || 0, Math.min(0.28, 0.05 + vn * 0.006));
+            if (p.wallCool <= 0 && this.onEvent && vn > 3) {
+              p.wallCool = 0.45;
+              this.onEvent({ type: 'terrainHit', speed: vn });
+            }
+            if (p.wallCool > 0) p.wallCool = Math.max(0, p.wallCool - dt);
+            return;
+          }
+        }
+      }
+      // ---- guardrail: solid everywhere, smashable on generated maps ----
+      // The rail ribbon stands RAIL_EXCESS past the corridor edge (1.05 m on generated maps,
+      // 1.0 m on the handcrafted ones). Crossing it outwards:
+      //   · generated maps (map.breakBarrier): fast enough → the section is torn open and the car
+      //     is placed just beyond the gap, so it drives out through it; too slow → bounce inside.
+      //   · handcrafted maps: always bounce inside (the rail is never a ghost — no noclip fence).
+      //   · already torn open → drive straight through the gap.
+      // No damage in any of these cases.
+      {
+        const a = this._railInfo(ox, oz, p.sampleIdx);
+        const b = this._railInfo(nx, nz, p.sampleIdx);
+        if (a && b && a.side === b.side && a.ex <= RAIL_EXCESS && b.ex > RAIL_EXCESS) {
+          const outSpeed = (b.ex - a.ex) / dt; // outward speed in m/s
+          const rx = b.ms.right.x * b.side;
+          const rz = b.ms.right.z * b.side;
+          const wm = this.map.wallMargin ?? 0;
+          const canBreak = typeof this.map.breakBarrier === 'function' && typeof this.map.isBarrierBroken === 'function';
+          const broken = canBreak && this.map.isBarrierBroken(b.idx, b.side, 1);
+          if (!broken && canBreak && !p.finished && p.railSmashCool <= 0 && outSpeed >= RAIL_SMASH_SPEED) {
+            // Hard enough: tear a gap, keep the momentum (just a little scrub), light shake, debris
+            try { this.map.breakBarrier(b.idx, b.side, RAIL_SMASH_SPAN); } catch (err) { console.warn('[engine] breakBarrier failed', err); }
+            const k = 0.9;
+            p.vx *= k;
+            p.vz *= k;
+            // Put the car cleanly past the torn rail so it never sits inside the ribbon
+            const beyond = wm + RAIL_EXCESS + 1.25;
+            nx = b.ms.pos.x + b.ms.right.x * beyond * b.side;
+            nz = b.ms.pos.z + b.ms.right.z * beyond * b.side;
+            if (race) race.shake = Math.max(race.shake || 0, 0.2 + Math.min(0.35, outSpeed * 0.012));
+            this._spawnBarrierDebris(b.ms.pos.x + b.ms.right.x * (wm + RAIL_EXCESS) * b.side, g.y + 0.25, b.ms.pos.z + b.ms.right.z * (wm + RAIL_EXCESS) * b.side, rx, rz, this.map.barrierColor, outSpeed);
+            p.railSmashCool = 0.3;
+            if (navigator.vibrate) { try { navigator.vibrate([30, 40, 60]); } catch { /* unsupported */ } }
+            if (this.onEvent) this.onEvent({ type: 'barrier', speed: outSpeed, side: b.side });
+            this._filmEvent({ type: 'barrier', speed: outSpeed, x: b.ms.pos.x + b.ms.right.x * wm * b.side, z: b.ms.pos.z + b.ms.right.z * wm * b.side });
+          } else if (!broken) {
+            // The rail holds: nudge the car back inside the rail line, kill the outward velocity
+            // with a soft rebound and a light shake — no damage.
+            const lim = wm + RAIL_EXCESS - 0.12;
+            nx = b.ms.pos.x + b.ms.right.x * lim * b.side;
+            nz = b.ms.pos.z + b.ms.right.z * lim * b.side;
+            const vOut = p.vx * rx + p.vz * rz;
+            if (vOut > 0) {
+              p.vx -= rx * vOut * 1.25;
+              p.vz -= rz * vOut * 1.25;
+            }
+            p.vx *= 0.985;
+            p.vz *= 0.985;
+            if (race) race.shake = Math.max(race.shake || 0, Math.min(0.14, 0.03 + outSpeed * 0.018));
+          }
+          // broken → drive straight through the gap, nothing to do
+        }
+      }
+      // ---- solid off-road scenery ----
+      // Trees, boulders, rock spires and buildings are real obstacles: once the car is off the
+      // road, it is pushed out of their footprint and the speed into them rebounds softly. No
+      // damage and no ghosting through trunks (generated maps expose map.obstaclesNear).
+      if (typeof this.map.obstaclesNear === 'function') {
+        const near = this.map.obstaclesNear(nx, nz);
+        if (near && near.length) {
+          for (let i = 0; i < near.length; i++) {
+            const o = near[i];
+            const dx = nx - o.x, dz = nz - o.z;
+            const minD = o.r + CAR_HIT_R;
+            const d2 = dx * dx + dz * dz;
+            if (d2 >= minD * minD) continue;
+            const d = Math.sqrt(d2);
+            // Degenerate centre hit: push straight back along the way the car came from
+            let nxn, nzn;
+            if (d < 1e-3) { nxn = -p.vx; nzn = -p.vz; const l = Math.hypot(nxn, nzn) || 1; nxn /= l; nzn /= l; }
+            else { nxn = dx / d; nzn = dz / d; }
+            nx = o.x + nxn * minD;
+            nz = o.z + nzn * minD;
+            const vn = -(p.vx * nxn + p.vz * nzn); // speed into the obstacle
+            if (vn > 0) {
+              const rest = 0.22;
+              p.vx += nxn * vn * (1 + rest);
+              p.vz += nzn * vn * (1 + rest);
+              p.vx *= 0.9;
+              p.vz *= 0.9;
+              if (vn > 2.2) {
+                if (race) race.shake = Math.max(race.shake || 0, Math.min(0.3, 0.06 + vn * 0.008));
+                // dust puff at the contact point
+                try {
+                  for (let k = 0; k < 4; k++) {
+                    _tmpV1.set(o.x + nxn * o.r, g.y + 0.35 + Math.random() * 0.5, o.z + nzn * o.r);
+                    _tmpV2.set(nxn * (1 + Math.random() * 2.5) + (Math.random() - 0.5) * 2, 1 + Math.random() * 2.2, nzn * (1 + Math.random() * 2.5) + (Math.random() - 0.5) * 2);
+                    this._spawnSmoke(_tmpV1, _tmpV2, { color: 0xcfc3ab, size: 0.6 + Math.random() * 0.5, grow: 2.8, life: 0.5 + Math.random() * 0.3, opacity: 0.35, gravity: -0.5, drag: 2.2 });
+                  }
+                } catch { /* cosmetic only */ }
+                if (p.wallCool <= 0 && this.onEvent && vn > 4) {
+                  p.wallCool = 0.4;
+                  this.onEvent({ type: 'obstacleHit', speed: vn });
+                  this._filmEvent({ type: 'obstacleHit', speed: vn, x: nx, z: nz });
+                }
+              }
+            } else {
+              p.vx *= 0.96;
+              p.vz *= 0.96;
+            }
+          }
+        }
+      }
+    }
+    g.x = nx;
+    g.z = nz;
     if (p.wallCool > 0) p.wallCool = Math.max(0, p.wallCool - dt);
   }
 
@@ -1494,23 +1882,63 @@ export class GameEngine {
     const speedAbs = Math.hypot(p.vx, p.vz);
     const speedRatio = clamp(Math.abs(vF) / p.maxSpeed, 0, 1.25);
 
-    // Nitro
-    const wantBoost = input.nitro && !p.finished && p.nitro > 0.04 && throttleIn > 0.1 && vF > 2;
-    if (wantBoost) {
-      p.nitro = Math.max(0, p.nitro - dt * 0.27);
+    // ---------- Turbo (Shift) ----------
+    // Real turbo behaviour: exhaust gas drives the turbine, so boost pressure builds with exhaust
+    // flow — slowly from low speed, quickly once the car is rolling — holds while Shift is down and
+    // dumps through the blow-off valve the moment you lift. Boost is torque, not a magic top speed:
+    // it pulls hardest out of corners and tapers off near the limiter, so flames, FOV kick and the
+    // gauge pressure all follow the real spool.
+    if (p.freeBoostT > 0) p.freeBoostT = Math.max(0, p.freeBoostT - dt);
+    if (p.overchargeT > 0) p.overchargeT = Math.max(0, p.overchargeT - dt);
+    if (p.backfireT > 0) p.backfireT = Math.max(0, p.backfireT - dt);
+    const freeBoost = p.freeBoostT > 0;      // blue canister: burns without draining the tank
+    const overcharged = p.overchargeT > 0;   // purple canister: harder pressure, free burn
+    const boostHeld = !!(input.nitro && !p.finished && throttleIn > 0.1 && vF > 2);
+    const canBoost = overcharged || freeBoost || p.nitro > 0.04;
+    const spoolBefore = p.spool || 0;
+    // Spool time 0→full pressure: ~1.05 s from a standstill, ~0.45 s at speed (more exhaust flow).
+    // A stronger nitrous stat (bigger turbo) spools faster; overcharge spools fastest.
+    const flow = clamp(speedRatio, 0, 1);
+    const spoolTime = (overcharged ? 0.32 : freeBoost ? 0.55 : 1.05 - 0.6 * flow) * (1 - 0.0025 * p.nitroStat);
+    const spoolRate = 1 / Math.max(0.2, spoolTime);
+    // Blow-off: pressure dumps quickly at high boost, slower when only lightly spooled
+    const bleedRate = spoolBefore > 0.45 ? 5.2 : 3.0;
+    p.spool = clamp(spoolBefore + dt * (boostHeld && canBoost ? spoolRate : -bleedRate), 0, 1);
+    const engaged = boostHeld && canBoost && p.spool > 0.05;
+    if (engaged && !freeBoost && !overcharged) {
+      // burns the tank faster the harder the turbo is working
+      p.nitro = Math.max(0, p.nitro - dt * (0.15 + 0.2 * p.spool));
     } else {
       p.nitro = Math.min(1, p.nitro + dt * (0.055 + (p.drifting ? 0.1 : 0)));
     }
-    p.boosting = wantBoost;
+    p.boosting = engaged;
+    // Gauge pressure in bar: creeps up with the turbine and peaks at the turbo/canister limit
+    const maxBar = (overcharged ? 2.0 : freeBoost ? 1.6 : 1.3) * (0.8 + p.nitroStat / 300);
+    const barTarget = engaged ? maxBar * (0.3 + 0.7 * p.spool) : 0;
+    p.boostBar = damp(p.boostBar || 0, barTarget, engaged ? 7 : 9, dt);
+    // Effective boost 0..~1.3 (0 when off): pressure × canister grade
+    const spoolK = engaged ? (0.3 + 0.7 * p.spool) * (overcharged ? 1.3 : freeBoost ? 1.12 : 1) : 0;
+    p.boostK = spoolK;
+    // Events: boost ignition, blow-off hiss + backfire crack when lifting off at pressure
+    if (engaged && !p.turboWasEngaged && this.onEvent) this.onEvent({ type: 'boost', over: overcharged, free: freeBoost });
+    if (!engaged && p.turboWasEngaged && spoolBefore > 0.3 && this.onEvent) this.onEvent({ type: 'blowoff', pressure: spoolBefore });
+    if (!engaged && p.turboWasEngaged && spoolBefore > 0.5) {
+      p.backfireT = 0.3;
+      if (this.onEvent) this.onEvent({ type: 'backfire' });
+    }
+    p.turboWasEngaged = engaged;
 
-    const boostMul = wantBoost ? 1.0 + 0.16 * (0.6 + p.nitroStat / 250) : 1.0;
     const devMul = this.devSpeedMul > 0 ? this.devSpeedMul : 1;
+    // Turbo adds torque, not top speed: just a small lift of the limiter, the real gain is acceleration
+    const boostMul = 1.0 + 0.045 * (0.6 + p.nitroStat / 250) * spoolK;
     const topSpeed = p.maxSpeed * boostMul * devMul * (drunk ? 0.965 : 1.0);
 
     // Engine
     if (throttleIn > 0.01) {
       const accelCurve = Math.pow(clamp(1 - vF / topSpeed, 0, 1), 0.55);
-      const accel = p.accel * (wantBoost ? 1.9 : 1.0) * throttleIn * accelCurve;
+      // Boost torque tapers with road speed: strongest on corner exit, mild near the limiter
+      const torqueK = spoolK * (1 - 0.45 * clamp(vF / p.maxSpeed, 0, 1));
+      const accel = p.accel * (1 + 1.25 * torqueK) * throttleIn * accelCurve;
       vF += accel * dt;
     }
     // Brakes / reverse
@@ -1524,7 +1952,7 @@ export class GameEngine {
       }
     }
     // Rolling drag + engine braking
-    const drag = 0.22 + (wantBoost ? 0 : 0.12) + (throttleIn < 0.05 ? 0.38 : 0);
+    const drag = 0.22 + (p.boosting ? 0 : 0.12) + (throttleIn < 0.05 ? 0.38 : 0);
     vF -= vF * drag * dt * (0.35 + speedRatio);
     if (Math.abs(vF) < 0.12 && throttleIn < 0.05 && brakeIn < 0.05) vF *= 0.6;
 
@@ -1715,7 +2143,8 @@ export class GameEngine {
       speed: vFnow,
       braking: brakeIn > 0.1 || drunk,
       handbrake: drunk,
-      boosting: wantBoost,
+      boosting: p.boosting,
+      boost: clamp(spoolK, 0, 1.4),
       roll,
       pitch,
     });
@@ -1750,14 +2179,24 @@ export class GameEngine {
     // Dustiness per surface: dirt, gravel, sand and dry shoulders throw dust; wet city asphalt barely.
     try {
       const DUST = {
-        savanna: [0xe8d4a8, 0xb89766, 1.0],
+        savanna: [0xe8cf9c, 0xb08a56, 1.0],
+        dunes: [0xedc48c, 0xb56a3c, 1.35],
         forest: [0xcbb999, 0x8a775c, 0.85],
         town: [0xd8ccb6, 0xa2957f, 0.5],
         coast: [0xe6d7b6, 0xbfa983, 0.85],
         tokyo: [0x9aa3b6, 0x5f6778, 0.14],
+        canal: [0xb9b3aa, 0x7a756d, 0.2],
+        alpine: [0xd8e2ea, 0x8c99a6, 0.35],
+        canyon: [0xe0b98a, 0xa06a42, 0.95],
+        tundra: [0xd9e0e6, 0x8a97a3, 0.4],
+        harbor: [0xc2beb6, 0x7c7872, 0.3],
+        tropic: [0xf0e4c2, 0xc4aa7c, 0.9],
       };
-      const dset = DUST[map.id] || DUST.savanna;
+      // Maps may carry their own dust palette (savanna golden sand, dunes red erg); otherwise fall
+      // back to the handcrafted table, then to the biome so generated ids still get the right dust.
+      const dset = (Array.isArray(map.dust) && map.dust.length >= 2 ? map.dust : null) || DUST[map.id] || DUST[map.biome] || DUST.savanna;
       const dustK = (map.dustiness ?? dset[2]) * (map.isNight && map.id === 'tokyo' ? 0.5 : 1);
+      const sandK = clamp(dustK - 1.0, 0, 1.3); // >0 on savanna / dunes: sand & dust plumes even on the road
       const offCarriage = p.corridorExcess > 0.03 || !!p.onSc || (p.onSc === null && !!p.alt);
       const airC = p.air || p.ramp;
       if (!airC && p.speed > 5.5 && dustK > 0.05) {
@@ -1766,7 +2205,9 @@ export class GameEngine {
           const speedK = clamp((p.speed - 5.5) / 26, 0, 1.3);
           const slipBoost = 1 + clamp(absSlip * 2.2, 0, 1.8);
           // Off-road: continuous rooster tails that grow with speed and slide. On tarmac: only when sliding hard.
-          const emit = (offCarriage ? 1 : 0) * speedK * slipBoost + (absSlip > 0.24 && p.speed > 11 ? (absSlip - 0.24) * 2.4 : 0);
+          // Sand/dust biomes: thick trailing rooster tails from the rear tyres at speed, even on tarmac.
+          const sandEmit = sandK > 0.02 ? sandK * (0.3 + speedK * 0.75) * (1 + absSlip * 1.4) * (p.boosting ? 1.35 : 1) : 0;
+          const emit = (offCarriage ? 1 : 0) * speedK * slipBoost + (absSlip > 0.24 && p.speed > 11 ? (absSlip - 0.24) * 2.4 : 0) + sandEmit;
           if (emit > 0.08) {
             p.dustTimer = clamp(0.075 / (0.45 + emit), 0.022, 0.085);
             const darkness = offCarriage ? clamp(0.35 + speedK * 0.5 + absSlip * 0.5, 0, 1) : 0.15;
@@ -1786,10 +2227,10 @@ export class GameEngine {
               );
               this._spawnSmoke(_tmpV1, _tmpV2, {
                 color: col,
-                size: (0.34 + Math.random() * 0.22) * (0.8 + speedK * 0.6),
-                grow: 1.5 + speedK * 1.5 + absSlip * 0.8,
-                life: 0.55 + Math.random() * 0.35,
-                opacity: clamp(0.26 + 0.3 * emit, 0.2, 0.62) * (0.65 + dustK * 0.35),
+                size: (0.34 + Math.random() * 0.22) * (0.8 + speedK * 0.6) * (1 + sandK * 0.55),
+                grow: 1.5 + speedK * 1.5 + absSlip * 0.8 + sandK * 0.9,
+                life: 0.55 + Math.random() * 0.35 + sandK * 0.3,
+                opacity: clamp(0.26 + 0.3 * emit, 0.2, 0.62) * (0.65 + dustK * 0.35) * (1 + sandK * 0.25),
                 gravity: -0.22,
                 drag: 2.1,
                 wind: 1.1 + speedK * 0.6,
@@ -1806,10 +2247,10 @@ export class GameEngine {
                 );
                 this._spawnSmoke(_tmpV1, _tmpV2, {
                   color: new THREE.Color(col).lerp(new THREE.Color(0xf4ecdc), 0.35).getHex(),
-                  size: (0.62 + Math.random() * 0.4) * (0.8 + speedK * 0.65),
-                  grow: 2.9 + speedK * 1.8 + absSlip * 1.2,
-                  life: 1.15 + Math.random() * 0.55,
-                  opacity: clamp(0.17 + 0.16 * emit, 0.1, 0.34) * (0.6 + dustK * 0.4),
+                  size: (0.62 + Math.random() * 0.4) * (0.8 + speedK * 0.65) * (1 + sandK * 0.7),
+                  grow: 2.9 + speedK * 1.8 + absSlip * 1.2 + sandK * 1.3,
+                  life: 1.15 + Math.random() * 0.55 + sandK * 0.45,
+                  opacity: clamp(0.17 + 0.16 * emit, 0.1, 0.34) * (0.6 + dustK * 0.4) * (1 + sandK * 0.3),
                   gravity: -0.42,
                   drag: 1.3,
                   wind: 1.9 + speedK * 0.9,
@@ -1850,6 +2291,28 @@ export class GameEngine {
           swirl: 0.35,
           fadePow: 2.0,
         });
+        // Turbo backfire: fat coloured pops from the tailpipes while boosting hard, and a
+        // crackling afterburn burst when Shift is released at high boost pressure.
+        if (p.backfireT > 0 || (p.boosting && (p.spool || 0) > 0.55)) {
+          const pops = p.backfireT > 0 ? 2 : 1;
+          for (let k = 0; k < pops; k++) {
+            const sideK = k === 0 ? -1 : 1;
+            _tmpV1.set(bx + right2.x * sideK * 0.34, by + 0.02, bz + right2.z * sideK * 0.34);
+            _tmpV2.set(-p.vx * 0.05 + right2.x * sideK * 0.5, 0.5 + Math.random() * 0.5, -p.vz * 0.05 + right2.z * sideK * 0.5);
+            this._spawnSmoke(_tmpV1, _tmpV2, {
+              color: p.overchargeT > 0 ? 0xc07bff : (p.freeBoostT > 0 ? 0x5cc8ff : 0xff9a3c),
+              size: 0.24 + Math.random() * 0.12,
+              grow: 2.0,
+              life: 0.2 + Math.random() * 0.1,
+              opacity: 0.78,
+              gravity: -0.15,
+              drag: 1.0,
+              wind: 0.3,
+              swirl: 0.6,
+              fadePow: 1.2,
+            });
+          }
+        }
       }
     } catch { /* dust is cosmetic only — never break physics for it */ }
 
@@ -1951,6 +2414,7 @@ export class GameEngine {
       if (br) { p.alt.a = br.a; p.alt.b = br.b; }
       p.cpIndex = clamp(p.cpIndex + 1, 0, race.gateM);
       p.missedGate = false;
+      p.missedT = 0;
       // Carry the last-gate respawn point with the car on the lane
       p.lastGateU = p.lapBase + gate.uEq;
       return;
@@ -1971,6 +2435,7 @@ export class GameEngine {
     p.lastGateU = p.lapBase + gate.u;
     p.cpIndex = clamp(p.cpIndex + 1, 0, race.gateM);
     p.missedGate = false;
+    p.missedT = 0;
   }
 
   /**
@@ -2111,14 +2576,29 @@ export class GameEngine {
     // Off-road = beyond the barrier line (or off a shortcut lane). The barrier is breachable for
     // OFF_TRACK_LIMIT seconds: steer back onto the road and the countdown resets to zero at once;
     // still off-road when it runs out → the car is put back where it last was on the road.
+    // A missed checkpoint is NOT part of this countdown: leaving the track for under 3 s never
+    // sends you back, even if you happened to cross a gate plane while you were off the road.
     const offRoad = offCorridor && !p.finished;
-    const offNow = offRoad || p.missedGate; // cutting past a required gate is handled separately
-    p.offTrackT = offNow ? p.offTrackT + dt : 0;
+    p.offTrackT = offRoad ? p.offTrackT + dt : 0;
     p.breachLeft = offRoad ? Math.max(0, OFF_TRACK_LIMIT - p.offTrackT) : 0;
+
+    // Missed checkpoint: the gate stays next, so no progress is possible without it. The driver has
+    // MISSED_GATE_LIMIT seconds to turn round and take it; reversing (heading back toward it)
+    // refreshes the window, so the way back is never cut short. Only somebody who keeps driving
+    // forward past the missed gate is put back at the last passed gate.
+    if (p.missedGate && !p.finished) {
+      if (along < -0.5) p.missedT = 0;
+      else p.missedT = (p.missedT || 0) + dt;
+    } else {
+      p.missedT = 0;
+    }
+    const missedOut = !p.finished && p.missedGate && (p.missedT || 0) > MISSED_GATE_LIMIT;
+    race.missedLeft = (!p.finished && p.missedGate) ? Math.max(0, MISSED_GATE_LIMIT - (p.missedT || 0)) : 0;
 
     let warn = '';
     if (!p.finished) {
-      if (offNow) warn = 'off';
+      if (offRoad) warn = 'off';
+      else if (missedOut) warn = 'gate';
       else if (p.wrongWayT > 0.6) warn = 'wrong';
     }
     race.wrongWay = warn;
@@ -2133,9 +2613,11 @@ export class GameEngine {
         p.vz *= k;
       }
       if (p.offTrackT > OFF_TRACK_LIMIT) {
-        // Grace over: back where the car left the road — or back to the last gate if one was cut
-        if (p.missedGate) this._respawnPlayer(p, race, 'gate');
-        else this._returnToRoad(p, race);
+        // Grace over: back exactly where the car left the road
+        this._returnToRoad(p, race);
+      } else if (missedOut) {
+        // Kept driving forward past the missed checkpoint: back to the last passed gate
+        this._respawnPlayer(p, race, 'gate');
       } else if (p.wrongWayT > 1.5) {
         // Wrong way: slow down, and if the driver keeps going backwards, put them back on track
         const k = Math.exp(-1.2 * dt);
@@ -2247,6 +2729,7 @@ export class GameEngine {
     p.crashSpin = 0;
     p.crashCool = 0.4;
     p.wallCool = 0.4;
+    p.railSmashCool = 0;
     p.wet = 0;
     p.air = false;
     p.airT = 0;
@@ -2274,11 +2757,13 @@ export class GameEngine {
     p.corridorExcess = -1;  // grace: the respawn itself never counts as off-track
     p.progressT = (((p.sampleUnwrapped / N) % 1) + 1) % 1;
     p.missedGate = false;
+    p.missedT = 0;
     p.wrongWayT = 0;
     p.offTrackT = 0;
     p.breachLeft = 0;
     race.wrongWay = '';
     race.offRoadLeft = 0;
+    race.missedLeft = 0;
     race.shake = 0;
     race.camInit = false; // camera follows the car to the respawn point
     if (this.onEvent) this.onEvent({ type: 'respawn', reason });
@@ -2309,8 +2794,13 @@ export class GameEngine {
         xp: race.sessionXp,
         credits: race.sessionCredits,
         driftXp: Math.round(p.driftXp),
+        distance: Math.max(0, p.raceDist || 0), // metres raced — drives the distance quests
         online: this.onlineMode,
       });
+    }
+    // End of the race = end of the film: stop recording now, the clip arrives via onEvent('film')
+    if (this.raceFilm) {
+      try { this.raceFilm.finish(); } catch (err) { console.warn('[film] finish failed', err); }
     }
   }
 
@@ -2361,6 +2851,12 @@ export class GameEngine {
     } catch { /* cosmetic only */ }
   }
 
+  /** Let the race film know about crash-like events (it may cut to a slow-motion instant replay). */
+  _filmEvent(ev) {
+    if (!this.raceFilm) return;
+    try { this.raceFilm.noteEvent(ev); } catch { /* the film must never affect the race */ }
+  }
+
   /** Shared crash bookkeeping: impact spin, camera shake and the crash event for audio/HUD. */
   _crashEvent(p, race, cause, closing, otherName, nx, nz) {
     if (p.crashCool > 0) return;
@@ -2380,6 +2876,7 @@ export class GameEngine {
     race.shake = Math.max(race.shake, 0.28 + 0.8 * impact);
     this._spawnCrashDebris(p.car.group.position.x - nx * 1.1, p.car.group.position.y, p.car.group.position.z - nz * 1.1, impact, nx, nz);
     if (this.onEvent) this.onEvent({ type: 'crash', cause, intensity: impact, other: otherName || '', x: p.car.group.position.x, z: p.car.group.position.z });
+    this._filmEvent({ type: 'crash', cause, intensity: impact, other: otherName || '', x: p.car.group.position.x, z: p.car.group.position.z });
   }
 
   /**
@@ -2388,6 +2885,8 @@ export class GameEngine {
    */
   _resolveCarContacts(dt, p, race) {
     if (p.crashCool > 0) p.crashCool = Math.max(0, p.crashCool - dt);
+    // Launch ghosting: cars pass through each other while leaving the grid
+    if (race.ghostT > 0) return;
     const MIN_D = 2.85;
     const MIN_D2 = MIN_D * MIN_D;
     const g = p.car.group;
@@ -2475,12 +2974,21 @@ export class GameEngine {
     const puddles = map.puddles;
 
     for (const r of race.rivals) {
-      // Target speed from the bot's difficulty profile, with rubber-banding so races stay close
-      const lv = r.bot || { speed: 0.82, jitter: 0.03, rubberUp: 0.13, rubberDown: 0.1, corner: 1, aggro: 1, wobble: 1.3 };
+      // Target speed from the bot's difficulty profile. Rubber-banding is asymmetric per level:
+      // a bot that is AHEAD eases off (strongly on Easy, barely on Ultra), a bot that is BEHIND
+      // chases only up to its chaseMax — so Easy never runs away from a struggling player.
+      const lv = r.bot || { speed: 0.8, jitter: 0.03, corner: 1, aggro: 1, wobble: 1.3, easeStart: 65, easeMax: 0.2, easeRate: 0.0007, chaseStart: 55, chaseMax: 0.13, chaseRate: 0.0005 };
       let target = this.devFreezeBots ? 0 : r.baseSpeed;
-      const gap = playerDist - r.raceDist;
-      if (gap > 60) target *= 1 + Math.min(0.13 + 0.05 * (lv.rubberUp - 0.13) / 0.05, (gap - 60) * 0.0005 * (lv.rubberUp / 0.13));
-      else if (gap < -110) target *= 1 - Math.min(0.16, (-gap - 110) * 0.0004 * (lv.rubberDown / 0.1));
+      const gap = playerDist - r.raceDist; // > 0: player leads · < 0: bot leads
+      const easeStart = lv.easeStart ?? 110, easeMax = lv.easeMax ?? 0.16, easeRate = lv.easeRate ?? 0.0004;
+      const chaseStart = lv.chaseStart ?? 60, chaseMax = lv.chaseMax ?? 0.13, chaseRate = lv.chaseRate ?? 0.0005;
+      if (gap < -easeStart) {
+        // Bot leads by more than easeStart metres → it backs off progressively (up to easeMax)
+        target *= 1 - Math.min(easeMax, (-gap - easeStart) * easeRate);
+      } else if (gap > chaseStart) {
+        // Player leads by more than chaseStart metres → the bot tries to keep up (up to chaseMax)
+        target *= 1 + Math.min(chaseMax, (gap - chaseStart) * chaseRate);
+      }
       // Corner slowdown based on curvature ahead (confident bots lift less, but everyone slows a bit)
       const tAhead = (r.t + 0.012) % 1;
       const tanA = map.curve.getTangentAt(tAhead).normalize();
@@ -2489,6 +2997,15 @@ export class GameEngine {
       target *= 1 - clamp(bend * 0.42 * lv.corner, 0, 0.3);
       target *= 1 - lv.jitter + Math.sin(this.time * (0.6 + lv.jitter * 9) + r.phase) * lv.jitter * 1.6;
       if (r.finished) target *= 0.55;
+      // Purple canister shockwave: rivals caught in the blast are slowed for a couple of seconds
+      if (r.slowT > 0) { r.slowT = Math.max(0, r.slowT - dt); target *= 0.6; }
+      // Bot launch: staggered delay + smooth throttle ramp from standstill, so nobody rockets into
+      // the player on frame 1
+      const lt = (race.launchT || 0) - (r.launchDelay || 0);
+      if (lt < AI_LAUNCH_RAMP) {
+        const k = clamp(lt / AI_LAUNCH_RAMP, 0, 1);
+        target *= k * k * (3 - 2 * k);
+      }
 
       r.speed = damp(r.speed, target, 0.8, dt);
       r.t += (r.speed * dt) / map.length;
@@ -2520,7 +3037,29 @@ export class GameEngine {
       const tz = lerp(a.tangent.z, b.tangent.z, frac);
 
       const laneWobble = Math.sin(r.t * map.length * 0.018 + r.phase) * (r.bot ? r.bot.wobble : 1.3);
-      const lat = clamp(r.lane + laneWobble, -map.wallMargin + 1.1, map.wallMargin - 1.1);
+      const latLimit = map.wallMargin - 1.1;
+      const baseLat = clamp(r.lane + laneWobble, -latLimit, latLimit);
+      // Courtesy rule: rivals never drive into the player. A rival that closes in on the player's
+      // car (from behind or alongside) steers to the open side of the road and passes beside it,
+      // then eases back to its own lane once it is safely ahead. PASS_GAP keeps the lateral centre
+      // distance above the car-contact radius, so a pass never registers as a crash.
+      let wantLat = baseLat;
+      const pl = p.sample;
+      const aheadP = playerDist - r.raceDist; // > 0: the player is ahead of this rival
+      if (!p.wrecked && pl && aheadP > -10 && aheadP < 28) {
+        const plx = p.car.group.position.x - pl.pos.x, plz = p.car.group.position.z - pl.pos.z;
+        const pLat = plx * pl.right.x + plz * pl.right.z; // player's lane on the road
+        const PASS_GAP = 3.05;
+        const right = pLat + PASS_GAP, left = pLat - PASS_GAP;
+        const canR = right <= latLimit, canL = left >= -latLimit;
+        if (canR && canL) wantLat = Math.abs(right - baseLat) <= Math.abs(left - baseLat) ? right : left;
+        else if (canR) wantLat = right;
+        else if (canL) wantLat = left;
+        else wantLat = pLat >= 0 ? -latLimit : latLimit; // extreme narrow road: hug the far edge
+      }
+      // Steer over briskly when lining up a pass from behind, relax back to the racing line afterwards
+      r.lat = r.lat == null ? baseLat : damp(r.lat, wantLat, aheadP > 0 && aheadP < 28 ? 3.6 : 2.4, dt);
+      const lat = clamp(r.lat, -latLimit, latLimit);
       const ax2 = px + rx * lat;
       const az2 = pz + rz * lat;
       // Exact road surface under the rival (refined between samples) — rivals are always grounded.
@@ -2563,6 +3102,74 @@ export class GameEngine {
     }
   }
 
+  // ---------- free-look camera (right mouse button) ----------
+
+  /** Feed pointer deltas while the right mouse button is held (Pointer Lock movementX/Y). */
+  addFreeLook(dx, dy) {
+    if (!this.freeLook) this.freeLook = { active: false, yaw: 0, pitch: 0.14 };
+    const fl = this.freeLook;
+    fl.yaw = clamp(fl.yaw - dx * 0.0028, -FREELOOK_YAW_LIMIT, FREELOOK_YAW_LIMIT);
+    fl.pitch = clamp(fl.pitch + dy * 0.0022, FREELOOK_PITCH_MIN, FREELOOK_PITCH_MAX);
+  }
+
+  /** Enable/disable free-look; releasing the button eases the camera back behind the car. */
+  setFreeLook(active) {
+    if (!this.freeLook) this.freeLook = { active: false, yaw: 0, pitch: 0.14 };
+    this.freeLook.active = !!active;
+    if (!active) { this.freeLook.yaw = 0; this.freeLook.pitch = 0.14; }
+  }
+
+  isFreeLooking() {
+    return !!(this.freeLook && this.freeLook.active);
+  }
+
+  // ---------- broadcast helicopter director ----------
+
+  /**
+   * The broadcast chopper IS the race film camera — you see its picture, never the aircraft. The
+   * model stays hidden for the whole race: no hovering next to the car, no fly-bys, nothing that
+   * can get between the camera and the road. The film itself is rendered off-screen by RaceFilm
+   * from its own heli camera, so the chopper never needs to exist in the visible scene.
+   */
+  _tickHeli(dt) {
+    const chopper = this.heli;
+    if (chopper) chopper.hide();
+  }
+
+  /** Canister collected: apply the colour's effect, burst VFX and notify the HUD/audio layer. */
+  _collectPickup(ev) {
+    const race = this.race;
+    if (!race) return;
+    const p = race.player;
+    const K = PICKUP_KINDS[ev.kind] || PICKUP_KINDS.yellow;
+    let rivalsHit = 0;
+    if (ev.kind === 'yellow') {
+      p.nitro = Math.min(1, p.nitro + 0.35);
+    } else if (ev.kind === 'blue') {
+      p.freeBoostT = Math.max(p.freeBoostT || 0, 6);
+      p.nitro = Math.min(1, p.nitro + 0.08);
+    } else if (ev.kind === 'purple') {
+      p.overchargeT = Math.max(p.overchargeT || 0, 8);
+      p.nitro = Math.min(1, p.nitro + 0.12);
+      // Shockwave: rivals within 80 m are slowed for a couple of seconds
+      for (const r of race.rivals) {
+        const dx = r.x - ev.x, dz = r.z - ev.z;
+        if (dx * dx + dz * dz < 80 * 80) { r.slowT = Math.max(r.slowT || 0, 2.6); rivalsHit++; }
+      }
+    }
+    // Coloured pickup burst around the canister
+    for (let i = 0; i < 14; i++) {
+      const ang = (i / 14) * Math.PI * 2;
+      _tmpV1.set(ev.x + Math.cos(ang) * 0.3, ev.y - 0.3 + Math.random() * 0.6, ev.z + Math.sin(ang) * 0.3);
+      _tmpV2.set(Math.cos(ang) * 3.2, 1.2 + Math.random() * 1.8, Math.sin(ang) * 3.2);
+      this._spawnSmoke(_tmpV1, _tmpV2, {
+        color: K.color, size: 0.3 + Math.random() * 0.15, grow: 2.2, life: 0.45 + Math.random() * 0.2,
+        opacity: 0.85, gravity: -0.3, drag: 1.6, wind: 0.2, swirl: 1.2, fadePow: 1.4,
+      });
+    }
+    if (this.onEvent) this.onEvent({ type: 'pickup', kind: ev.kind, label: K.label, effect: K.effect, rivals: rivalsHit });
+  }
+
   _updateRaceCamera(dt) {
     const race = this.race;
     const p = race.player;
@@ -2571,6 +3178,11 @@ export class GameEngine {
     const fwd = new THREE.Vector3(-Math.sin(p.heading), 0, -Math.cos(p.heading));
     const speedRatio = clamp(p.speed / p.maxSpeed, 0, 1.2);
     const mode = race.camMode;
+    // Finish cinematic (camera cuts around the car that just crossed the line) takes over first
+    if (race.cine) {
+      this._updateFinishCamera(dt);
+      return;
+    }
     // Countdown showcase orbit + wreck orbit take over the camera completely
     if (race.counting || p.wrecked) {
       this._updateFlexCamera(dt, !!p.wrecked);
@@ -2582,19 +3194,20 @@ export class GameEngine {
     let side = 0;
     // Dynamic FOV: 60° at rest → ~72° at top speed / nitro (eased with the damp below)
     const sr = clamp(speedRatio, 0, 1);
-    let fovTarget = 60 + 10.5 * Math.pow(sr, 0.85) + (p.boosting ? 2.5 : 0);
+    const boostFov = p.boosting ? 1.8 + 4.2 * clamp(p.boostK || 0, 0, 1.3) : 0;
+    let fovTarget = 60 + 10.5 * Math.pow(sr, 0.85) + boostFov;
     let ahead = 7;
 
     if (mode === 1) {
       dist = -0.35;
       height = 1.06;
       ahead = 24;
-      fovTarget = 68 + 8 * sr + (p.boosting ? 3 : 0);
+      fovTarget = 68 + 8 * sr + boostFov * 1.1;
     } else if (mode === 2) {
       dist = 11.5 + speedRatio * 1.5;
       height = 4.3;
       ahead = 5;
-      fovTarget = 54 + 7 * sr + (p.boosting ? 1.5 : 0);
+      fovTarget = 54 + 7 * sr + boostFov * 0.6;
     }
 
     // Pull camera slightly away from walls
@@ -2615,12 +3228,33 @@ export class GameEngine {
       car.position.z + fwd.z * ahead,
     );
 
+    // Right-mouse free look: orbit the car with pointer deltas. While the button is held the camera
+    // is fully free; when released the orbit yaw/pitch reset so the chase camera blends straight back.
+    const fl = this.freeLook;
+    const free = !!(fl && (fl.active || Math.abs(fl.yaw) > 0.002 || Math.abs(fl.pitch - 0.14) > 0.002));
+    if (free) {
+      if (!fl.active) {
+        fl.yaw = damp(fl.yaw, 0, 9, dt);
+        fl.pitch = damp(fl.pitch, 0.14, 9, dt);
+      }
+      const yaw = p.heading + fl.yaw;
+      const odist = 6.4 + speedRatio * 1.6;
+      const radius = odist * Math.cos(fl.pitch);
+      const hgt = 2.0 + Math.sin(fl.pitch) * odist + 0.35 * Math.cos(fl.pitch);
+      desired.set(
+        car.position.x + Math.sin(yaw) * radius,
+        car.position.y + Math.max(0.55, hgt),
+        car.position.z + Math.cos(yaw) * radius,
+      );
+      lookTarget.set(car.position.x, car.position.y + 1.0, car.position.z);
+    }
+
     if (!race.camInit) {
       race.camPos.copy(desired);
       race.camLook.copy(lookTarget);
       race.camInit = true;
     } else {
-      const posLambda = mode === 1 ? 30 : 7.5;
+      const posLambda = free ? 22 : mode === 1 ? 30 : 7.5;
       race.camPos.lerp(desired, 1 - Math.exp(-posLambda * dt));
       race.camLook.lerp(lookTarget, 1 - Math.exp(-12 * dt));
     }
@@ -2641,6 +3275,92 @@ export class GameEngine {
   }
 
   // ---------- input bridge ----------
+
+  // ---------- finish cinematic ----------
+
+  /**
+   * Start the post-finish cinematic: the race keeps running (car auto-brakes to a stop, slow
+   * motion at first) while the camera cuts through four angles around the car. main.js calls
+   * this from its onFinish handler and opens the results panel when the sequence has played.
+   */
+  startFinishCine() {
+    const race = this.race;
+    if (!race) return;
+    race.cine = { t: 0, cut: -1 };
+    race.camInit = false;
+    race.shake = 0;
+    if (this.onEvent) this.onEvent({ type: 'finishCine' });
+  }
+
+  /**
+   * Camera director for the finish cinematic. Four hard-cut shots relative to the car's heading:
+   *   0  photo finish  — low lens floating ahead, pulling back as the car crosses the line
+   *   1  side profile  — right-hand dolly from the front wheel back to the rear arch
+   *   2  rear 3/4      — low and close on the light bar, wing and diffuser
+   *   3  crane orbit   — rising, orbiting hero wide around the stopped car (podium feel)
+   */
+  _updateFinishCamera(dt) {
+    const race = this.race;
+    const p = race.player;
+    const car = p.car.group;
+    const cam = this.camera;
+    const c = race.cine;
+    c.t += dt;
+    const t = c.t;
+    const fwd = _tmpV1.set(-Math.sin(p.heading), 0, -Math.cos(p.heading));
+    const rgt = _tmpV2.set(Math.cos(p.heading), 0, -Math.sin(p.heading));
+    const cx = car.position.x, cy = car.position.y, cz = car.position.z;
+    let shot = 0;
+    if (t >= 1.9) shot = 1;
+    if (t >= 3.6) shot = 2;
+    if (t >= 5.2) shot = 3;
+    const t0 = [0, 1.9, 3.6, 5.2][shot];
+    const t1 = [1.9, 3.6, 5.2, FINISH_CINE_SECONDS][shot];
+    const e = clamp((t - t0) / (t1 - t0), 0, 1);
+    const es = e * e * (3 - 2 * e);
+    let px, py, pz, lx, ly, lz, fov;
+    if (shot === 0) {
+      const d = 10.5 - 3.6 * es, s = 2.9 - 1.3 * es, h = 0.5 + 0.3 * es;
+      px = cx + fwd.x * d + rgt.x * s; py = cy + h; pz = cz + fwd.z * d + rgt.z * s;
+      lx = cx + fwd.x * 0.5; ly = cy + 0.55; lz = cz + fwd.z * 0.5;
+      fov = 34 + 5 * es;
+    } else if (shot === 1) {
+      const d = 6.4 - 0.5 * es, along = 1.6 - 3.4 * es, h = 0.95 + 0.25 * es;
+      px = cx + rgt.x * d + fwd.x * along; py = cy + h; pz = cz + rgt.z * d + fwd.z * along;
+      lx = cx; ly = cy + 0.66; lz = cz;
+      fov = 36;
+    } else if (shot === 2) {
+      const d = 4.4 + 1.0 * es, s = 2.8 - 1.2 * es, h = 1.0 + 0.55 * es;
+      px = cx - fwd.x * d + rgt.x * s; py = cy + h; pz = cz - fwd.z * d + rgt.z * s;
+      lx = cx - fwd.x * 0.3; ly = cy + 0.62; lz = cz - fwd.z * 0.3;
+      fov = 42;
+    } else {
+      const a = 0.55 + 1.85 * es;
+      const r = 5.2 + 3.4 * es;
+      const h = 1.35 + 4.3 * Math.pow(es, 1.25);
+      px = cx + rgt.x * Math.sin(a) * r - fwd.x * Math.cos(a) * r;
+      py = cy + h;
+      pz = cz + rgt.z * Math.sin(a) * r - fwd.z * Math.cos(a) * r;
+      lx = cx; ly = cy + 0.6 - 0.15 * es; lz = cz;
+      fov = 44 + 6 * es;
+    }
+    if (c.cut !== shot) {
+      // Hard cut: jump straight to the new angle and snap the lens
+      c.cut = shot;
+      race.camPos.set(px, py, pz);
+      race.camLook.set(lx, ly, lz);
+      cam.fov = fov;
+    } else {
+      _tmpV3.set(px, py, pz);
+      race.camPos.lerp(_tmpV3, 1 - Math.exp(-14 * dt));
+      _tmpV3.set(lx, ly, lz);
+      race.camLook.lerp(_tmpV3, 1 - Math.exp(-16 * dt));
+      cam.fov = damp(cam.fov, fov, 6, dt);
+    }
+    cam.position.copy(race.camPos);
+    cam.lookAt(race.camLook);
+    cam.updateProjectionMatrix();
+  }
 
   // ---------- countdown / wreck showcase camera ----------
 
@@ -3045,6 +3765,146 @@ export class GameEngine {
 
   // ---------- frame ----------
 
+  /**
+   * Preload / warm-up for the boot loading screen: pre-compile the visible scene's shaders and render
+   * a few real frames so the very first frame the player sees is the finished menu, with no
+   * shader-compile hitch. Safe to call at any time; never throws.
+   */
+  warmup(frames = 2) {
+    try {
+      if (this.renderer && this.scene && this.camera) this.renderer.compile(this.scene, this.camera);
+    } catch (err) { console.warn('[warmup] compile failed', err); }
+    const n = Math.max(1, Math.min(6, frames | 0));
+    for (let i = 0; i < n; i++) {
+      try { this._tick(1 / 60); } catch (err) { this._noteRuntimeError(err); }
+    }
+    try { this.renderer.getContext().finish(); } catch { /* not fatal */ }
+    return true;
+  }
+
+  /**
+   * Boot preload: compile the race-only shaders once (rain particles, day/night overlay, gates and
+   * canisters) on the current scene, then tear the props down again. Runs synchronously between
+   * frames while the loading screen is up, so the first race does not hitch on shader compilation.
+   * Never throws.
+   */
+  /**
+   * Route shader warm-up ("preload the maps"): every route builder gets built once, its materials
+   * are compiled for day AND night (race light rig) and the material objects are then kept alive
+   * for the session — three.js only frees a WebGL program when its material is disposed, so the
+   * compiled programs stay cached and choosing a route later does not compile shaders again.
+   * Geometry and textures are released right away. Never throws.
+   */
+  warmupRouteShaders(ids = [], onStep = () => {}) {
+    const r = this.renderer;
+    if (!r || !this.scene || !this.camera || !ids.length) return 0;
+    if (!this._shaderKeep) this._shaderKeep = [];
+    const camPos = this.camera.position.clone();
+    const camQuat = this.camera.quaternion.clone();
+    let done = 0;
+    // Night race light rig: same shape as the player car's race lights (2 headlight spots + tail glow)
+    const rig = new THREE.Group();
+    for (const side of [-1, 1]) {
+      const spot = new THREE.SpotLight(0xdbe8ff, 260, 85, 0.46, 0.6, 1.25);
+      spot.position.set(side * 0.62, 0.68, -1.9);
+      spot.target.position.set(side * 0.9, -0.4, -30);
+      rig.add(spot, spot.target);
+    }
+    const glow = new THREE.PointLight(0xff2828, 3.2, 6.5, 2.0);
+    glow.position.set(0, 0.85, 2.9);
+    rig.add(glow);
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      onStep(i / ids.length, `Compiling route shaders ${i + 1}/${ids.length}…`);
+      const before = new Set(this.scene.children);
+      let built = false;
+      try {
+        this._disposeWeather();
+        const map = MAP_BUILDERS[id] ? MAP_BUILDERS[id](this.scene) : buildGeneratedMap(this.scene, id);
+        if (map && map.curve) {
+          // Park the camera and the night light rig on the start grid, compile day + night variants
+          const p0 = map.curve.getPointAt(0.004), p1 = map.curve.getPointAt(0.03);
+          this.camera.position.set(p0.x, p0.y + 2.4, p0.z);
+          this.camera.lookAt(p1.x, p1.y + 1.2, p1.z);
+          this.camera.updateMatrixWorld();
+          rig.position.set(p0.x, p0.y, p0.z);
+          rig.visible = false;
+          this.scene.add(rig);
+          r.compile(this.scene, this.camera);
+          rig.visible = true;
+          r.compile(this.scene, this.camera);
+          built = true;
+        }
+      } catch (err) {
+        console.warn('[warmup] route ' + id + ' skipped', err);
+      } finally {
+        if (rig.parent) rig.parent.remove(rig);
+        // Keep the route's materials alive (→ keeps their compiled GPU programs), free the rest
+        const added = this.scene.children.filter((c) => !before.has(c) && c !== rig);
+        for (const root of added) {
+          root.traverse((o) => {
+            if (o.geometry) { try { o.geometry.dispose(); } catch { /* ignore */ } }
+            const mats = Array.isArray(o.material) ? o.material : o.material ? [o.material] : [];
+            for (const m of mats) {
+              if (m.userData.__kept) continue;
+              m.userData.__kept = true;
+              for (const k of ['map', 'roughnessMap', 'bumpMap', 'emissiveMap', 'normalMap', 'alphaMap']) {
+                if (m[k] && m[k].isTexture) { try { m[k].dispose(); } catch { /* ignore */ } }
+              }
+              this._shaderKeep.push(m);
+            }
+          });
+          this.scene.remove(root);
+        }
+        this.scene.fog = null;
+        this.scene.background = null;
+        this.scene.environmentIntensity = 1;
+        if (built) done++;
+      }
+    }
+    this.camera.position.copy(camPos);
+    this.camera.quaternion.copy(camQuat);
+    this.camera.updateMatrixWorld();
+    try { r.getContext().finish(); } catch { /* not fatal */ }
+    return done;
+  }
+
+  warmupRaceShaders() {
+    const r = this.renderer;
+    if (!r || !this.scene || !this.camera || !this.map) return 0;
+    this._disposeRaceProps();
+    this._disposeWeather();
+    this._disposeStunts();
+    let compiled = 0;
+    try {
+      // Race props (canisters, chopper, stunts) once, then EVERY weather preset with its day/night
+      // overlay — so the mid-race weather change and sunset never compile a shader mid-race.
+      this.pickups = new PickupField(this.scene, this.map);
+      this.heli = new BroadcastHeli(this.scene);
+      _hPos.set(this.camera.position.x + 9, this.camera.position.y + 8, this.camera.position.z - 9);
+      _hFocus.set(this.camera.position.x, this.camera.position.y - 1, this.camera.position.z - 8);
+      this.heli.fly(0, 0, _hPos, _hFocus);
+      try { this.stunts = buildStunts(this.scene, this.map, { seed: 1 }); } catch (err) { console.warn('[warmup] stunts skipped', err); }
+      for (const wid of WEATHER_IDS) {
+        try {
+          this._disposeWeather();
+          this.weatherFx = applyWeather(this.scene, this.map, wid);
+          this.dayCycle = createDayCycle(this.scene, this.map, { weather: wid, startHour: 21.5 });
+          r.compile(this.scene, this.camera);
+          compiled++;
+        } catch (err) { console.warn('[warmup] weather ' + wid + ' skipped', err); }
+      }
+    } catch (err) {
+      console.warn('[warmup] race shaders skipped', err);
+    } finally {
+      this._disposeRaceProps();
+      this._disposeWeather();
+      this._disposeStunts();
+      try { r.getContext().finish(); } catch { /* not fatal */ }
+    }
+    return compiled;
+  }
+
   start() {
     if (this.rafId) return;
     this.clock.start();
@@ -3100,28 +3960,65 @@ export class GameEngine {
           this._updateWrecked(dt);
         } else {
           race.time += dt;
+          race.launchT = (race.launchT || 0) + dt;
+          if (race.ghostT > 0) race.ghostT = Math.max(0, race.ghostT - dt);
+          // Weather changes during the round: every 30–48 s of driving the next weather rolls in
+          race.weatherT = (race.weatherT || 0) + dt;
+          if (race.weatherT >= (race.weatherNext || 40)) this._cycleWeather();
+          // Finish cinematic: slow motion as the car crosses the line, easing back to real time
+          const slowK = race.cine ? (race.cine.t < 1.9 ? 0.4 : race.cine.t < 3.6 ? 0.62 : 1) : 1;
+          const pdt = dt * slowK;
           const input = this._readInput();
-          this._updatePlayerPhysics(dt, input);
-          if (!p.wrecked) this._checkBreakables(p, race, dt);
-          this._updateRivals(dt);
+          this._updatePlayerPhysics(pdt, input);
+          if (p.finished) {
+            // After the flag the car rolls to a quick, controlled stop (the cine frames it)
+            const k = Math.exp(-1.9 * pdt);
+            p.vx *= k; p.vz *= k;
+          }
+          if (!p.wrecked) this._checkBreakables(p, race, pdt);
+          this._updateRivals(pdt);
+          // Track canisters: proximity pickup, burst VFX + event (yellow / blue / purple effects)
+          if (this.pickups) this.pickups.update(dt, p.finished ? null : p.car.group.position, this.time, (ev) => this._collectPickup(ev));
         }
+        this._tickHeli(dt);
         this._updateRaceCamera(dt);
         this._updateRemotes(dt);
         this._updateSmoke(dt);
-        if (this.weatherFx) this.weatherFx.update(dt, this.camera);
-        if (this.dayCycle) {
-          this.dayCycle.update(dt, this.camera);
-          race.weatherExposure = (this.weatherFx ? this.weatherFx.exposure : 1) * this.dayCycle.exposureMul;
-          race.tod = { hour: this.dayCycle.hour, clock: this.dayCycle.clock, label: this.dayCycle.label, dark: this.dayCycle.dark };
-          this._applyNightLook(this.dayCycle.dark);
+        // Layered effects are isolated from each other: if a weather effect, the day cycle or the map
+        // update ever throws mid-race, that layer is switched off and the race keeps rendering.
+        if (this.weatherFx) {
+          try { this.weatherFx.update(dt, this.camera); } catch (err) {
+            this._noteRuntimeError(err);
+            try { this.weatherFx.dispose(); } catch { /* already gone */ }
+            this.weatherFx = null;
+          }
         }
-        this.map.update(this.time, dt, this.camera, p.car.group.position);
+        if (this.dayCycle) {
+          try {
+            this.dayCycle.update(dt, this.camera);
+            race.weatherExposure = (this.weatherFx ? this.weatherFx.exposure : 1) * this.dayCycle.exposureMul;
+            race.tod = { hour: this.dayCycle.hour, clock: this.dayCycle.clock, label: this.dayCycle.label, dark: this.dayCycle.dark };
+            this._applyNightLook(this.dayCycle.dark);
+          } catch (err) {
+            this._noteRuntimeError(err);
+            this._disposeDayCycle();
+          }
+        }
+        try { this.map.update(this.time, dt, this.camera, p.car.group.position); } catch (err) { this._noteRuntimeError(err); }
         if (this.audio) {
           this.audio.update(dt, p.wrecked || race.counting ? 0 : clamp(p.speed / p.maxSpeed, 0, 1.2), p.wrecked || race.counting ? 0 : Math.min(1, Math.abs(p.slip) * 1.5), p.wrecked ? false : p.brake > 0.1, p.boosting && !p.wrecked, !p.finished && !p.wrecked && !race.counting);
         }
       }
     }
 
+    // Race film: record one more heli-cam frame before the main view is drawn (never breaks the race)
+    if (this.raceFilm && this.mode === 'race') {
+      try { this.raceFilm.update(dt, this); } catch (err) {
+        console.warn('[film] stopped', err);
+        try { this.raceFilm.dispose(); } catch { /* already gone */ }
+        this.raceFilm = null;
+      }
+    }
     this._renderMain();
     this._emitFrame(dt);
   }
@@ -3160,6 +4057,11 @@ export class GameEngine {
       hud.gear = p.vForward < -0.5 ? 'R' : gear;
       hud.nitro = p.nitro;
       hud.boosting = p.boosting;
+      hud.spool = p.spool || 0;
+      hud.boostBar = p.boostBar || 0;
+      hud.boostK = p.boostK || 0;
+      hud.freeBoost = p.freeBoostT || 0;
+      hud.overcharge = p.overchargeT || 0;
       hud.progressPct = progress * 100;
       hud.leaderPct = clamp(leaderDist / totalDist, 0, 1) * 100;
       hud.lap = clamp(p.lap + 1, 1, race.laps);
@@ -3179,6 +4081,7 @@ export class GameEngine {
       hud.crash = p.crashT > 0 ? p.crashT : 0;
       hud.wrongWay = race.wrongWay; // 'wrong' | 'off' | '' — shown as a HUD warning
       hud.offRoadLeft = race.offRoadLeft || 0; // seconds left in the barrier-breach grace
+      hud.missedLeft = race.missedLeft || 0; // seconds left to go back through a missed checkpoint
       hud.health = p.health;
       hud.maxHealth = p.maxHealth;
       hud.wrecked = p.wrecked;

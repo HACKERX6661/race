@@ -52,6 +52,55 @@ function makeWashTexture() {
   return tex;
 }
 
+/**
+ * Soft-glowing orb texture for the sun / moon sprites (radial gradient on a transparent canvas).
+ * The bright core covers the inner ~26% of the half-size; the rest is the atmospheric halo.
+ */
+function makeOrbTexture(kind) {
+  const size = 256;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d');
+  if (!ctx) return null;
+  const r = size / 2;
+  const g = ctx.createRadialGradient(r, r, 0, r, r, r);
+  if (kind === 'sun') {
+    g.addColorStop(0, 'rgba(255,255,246,1)');
+    g.addColorStop(0.2, 'rgba(255,246,214,1)');
+    g.addColorStop(0.27, 'rgba(255,226,150,0.96)');
+    g.addColorStop(0.34, 'rgba(255,190,96,0.5)');
+    g.addColorStop(0.56, 'rgba(255,150,60,0.16)');
+    g.addColorStop(1, 'rgba(255,120,40,0)');
+  } else {
+    g.addColorStop(0, 'rgba(250,252,255,1)');
+    g.addColorStop(0.24, 'rgba(232,238,255,1)');
+    g.addColorStop(0.3, 'rgba(196,210,244,0.92)');
+    g.addColorStop(0.36, 'rgba(150,175,235,0.34)');
+    g.addColorStop(0.62, 'rgba(110,140,220,0.12)');
+    g.addColorStop(1, 'rgba(90,120,210,0)');
+  }
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+  if (kind === 'moon') {
+    // A few soft maria so the moon reads as a body, not a flat white dot
+    ctx.globalCompositeOperation = 'source-atop';
+    for (const [mx, my, mr, a] of [[0.44, 0.42, 0.075, 0.22], [0.58, 0.55, 0.055, 0.18], [0.5, 0.62, 0.04, 0.16], [0.38, 0.56, 0.035, 0.14]]) {
+      ctx.fillStyle = `rgba(120,136,176,${a})`;
+      ctx.beginPath();
+      ctx.arc(mx * size, my * size, mr * size, 0, TAU);
+      ctx.fill();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 function pickStartHour(weather, nightMap) {
   if (weather === 'golden') return 17.2 + Math.random() * 0.7;
   const r = Math.random();
@@ -130,6 +179,41 @@ export function createDayCycle(scene, map, { weather = 'clear', startHour = null
   overlay.visible = false;
   scene.add(overlay);
 
+  // ---------- visible sun & moon discs ----------
+  // Sprites parked far behind the scenery in the direction of the sun rig, so they sit on the sky
+  // dome (the wash sphere is drawn first, sprites render over it) while terrain, buildings and
+  // trees still occlude them. They follow the active camera horizontally to behave like a skybox.
+  const ORB_DIST = 1650; // inside camera.far (3200), outside the wash sphere (1150)
+  const sunRig = rigs.find((r) => r.kind === 'sun') || null;
+  const makeOrb = (kind, blending, renderOrder) => {
+    const tex = makeOrbTexture(kind);
+    const mat = new THREE.SpriteMaterial({
+      map: tex,
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      depthTest: true,
+      fog: false,
+      toneMapped: false,
+      blending,
+    });
+    const sp = new THREE.Sprite(mat);
+    sp.name = `daycycle-${kind}`;
+    sp.renderOrder = renderOrder;
+    sp.visible = false;
+    sp.frustumCulled = false;
+    scene.add(sp);
+    return sp;
+  };
+  const sunOrb = makeOrb('sun', THREE.AdditiveBlending, -8);
+  const moonOrb = makeOrb('moon', THREE.NormalBlending, -8);
+  const SUN_HOT = new THREE.Color(0xfff6dc);
+  const SUN_LOW = new THREE.Color(0xff8a3c);
+  const MOON_COOL = new THREE.Color(0xedf5ff);
+  const MOON_WARM = new THREE.Color(0xffe6c7);
+  const orbTint = new THREE.Color();
+
   let exposureMul = 1;
   let dark = nightMap;
   let label = '';
@@ -196,6 +280,41 @@ export function createDayCycle(scene, map, { weather = 'clear', startHour = null
     }
     overlay.visible = mat.opacity > 0.01;
     if (overlay.visible && camera) overlay.position.set(camera.position.x, 0, camera.position.z);
+
+    // Sun and moon discs (el is the true sun elevation: +1 at noon, 0 at 06:00/18:00, -1 at midnight)
+    if (sunRig) {
+      const az = sunRig.az0 + ((hour - 12) / 24) * TAU;
+      const ch = Math.sqrt(Math.max(0, 1 - el * el));
+      const cx = camera ? camera.position.x : 0;
+      const cy = camera ? camera.position.y : 0;
+      const cz = camera ? camera.position.z : 0;
+
+      // Sun: rises in the east (az), sets in the west; warm, larger and dimmer at the horizon
+      const sunOp = smoothstep(-0.075, 0.035, el);
+      sunOrb.visible = sunOp > 0.01;
+      if (sunOrb.visible) {
+        sunOrb.position.set(cx + Math.cos(az) * ch * ORB_DIST, cy + el * ORB_DIST, cz + Math.sin(az) * ch * ORB_DIST);
+        const s = 170 + warm * 85;
+        sunOrb.scale.set(s, s, 1);
+        orbTint.copy(SUN_HOT).lerp(SUN_LOW, warm);
+        sunOrb.material.color.copy(orbTint);
+        sunOrb.material.opacity = sunOp * lerp(0.82, 1, smoothstep(0, 0.22, el));
+      }
+
+      // Moon: opposite the sun, so it is up all night and sets as the sun rises
+      const mEl = -el;
+      const mOp = smoothstep(-0.06, 0.07, mEl);
+      moonOrb.visible = mOp > 0.01;
+      if (moonOrb.visible) {
+        const mAz = az + Math.PI;
+        moonOrb.position.set(cx + Math.cos(mAz) * ch * ORB_DIST, cy + mEl * ORB_DIST, cz + Math.sin(mAz) * ch * ORB_DIST);
+        const s = 118 + (1 - smoothstep(0, 0.3, mEl)) * 22;
+        moonOrb.scale.set(s, s, 1);
+        orbTint.copy(MOON_COOL).lerp(MOON_WARM, warm * 0.5);
+        moonOrb.material.color.copy(orbTint);
+        moonOrb.material.opacity = mOp * lerp(0.86, 1, smoothstep(0.05, 0.3, mEl));
+      }
+    }
   }
 
   // First frame must already be correct (before hour0 is used to derive az0 the rigs stay at authored azimuth)
@@ -224,6 +343,11 @@ export function createDayCycle(scene, map, { weather = 'clear', startHour = null
       overlay.geometry.dispose();
       if (overlay.material.map) overlay.material.map.dispose();
       overlay.material.dispose();
+      for (const orb of [sunOrb, moonOrb]) {
+        scene.remove(orb);
+        if (orb.material.map) orb.material.map.dispose();
+        orb.material.dispose();
+      }
       for (const rig of rigs) {
         rig.light.intensity = rig.base;
         rig.light.color.copy(rig.color);

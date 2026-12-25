@@ -1251,3 +1251,83 @@ export function createFacadeTexture(variant = 0) {
   tex.wrapT = THREE.ClampToEdgeWrapping;
   return tex;
 }
+
+/** Wind-rippled sand (savanna / desert): warm albedo, ripple crests in the bump map, grain speckle. */
+export function createSandTextures({ repeat = [1, 1], tone = 'golden' } = {}) {
+  const size = 512;
+  const rng = seededRand(tone === 'red' ? 60321 : 51207);
+  const albC = document.createElement('canvas');
+  albC.width = size; albC.height = size;
+  const a = albC.getContext('2d');
+  const roughC = document.createElement('canvas');
+  roughC.width = size; roughC.height = size;
+  const r = roughC.getContext('2d');
+  const bumpC = document.createElement('canvas');
+  bumpC.width = size; bumpC.height = size;
+  const b = bumpC.getContext('2d');
+
+  const T = tone === 'red'
+    ? { base: '#b9713f', light: '#d38c54', dark: '#9a582f', crestDark: 'rgba(112,56,24,0.42)', crestLight: 'rgba(244,190,132,0.40)' }
+    : { base: '#d2ab6c', light: '#e6c68d', dark: '#b88c53', crestDark: 'rgba(122,88,44,0.42)', crestLight: 'rgba(252,230,182,0.42)' };
+
+  a.fillStyle = T.base; a.fillRect(0, 0, size, size);
+  r.fillStyle = '#f2f2f2'; r.fillRect(0, 0, size, size); // dry sand is fully rough
+  b.fillStyle = '#808080'; b.fillRect(0, 0, size, size);
+
+  // Broad soft patches (lighter crests / darker troughs)
+  for (let i = 0; i < 24; i++) {
+    const x = rng() * size, y = rng() * size, rad = 48 + rng() * 96;
+    const g = a.createRadialGradient(x, y, 4, x, y, rad);
+    g.addColorStop(0, rng() > 0.5 ? T.light : T.dark);
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    a.globalAlpha = 0.3;
+    a.fillStyle = g;
+    a.fillRect(x - rad, y - rad, rad * 2, rad * 2);
+    a.globalAlpha = 1;
+  }
+
+  // Wind ripples: wavy horizontal crest lines (integer wave counts keep the tile seamless in X)
+  const rows = 30;
+  const rowH = size / rows;
+  for (let ri = 0; ri < rows; ri++) {
+    const y0 = (ri + 0.5) * rowH;
+    const amp = 4 + rng() * 6;
+    const k = 2 + Math.floor(rng() * 3);
+    const ph = rng() * Math.PI * 2;
+    const wave = (x) => y0 + Math.sin((x / size) * Math.PI * 2 * k + ph) * amp;
+    for (const [col, lw, dy] of [[T.crestDark, 2.8, 0], [T.crestLight, 2.0, -3.2]]) {
+      a.strokeStyle = col; a.lineWidth = lw; a.lineCap = 'round';
+      a.beginPath();
+      for (let x = -4; x <= size + 4; x += 8) { const y = wave(x) + dy; if (x === -4) a.moveTo(x, y); else a.lineTo(x, y); }
+      a.stroke();
+      // bump: crests bright, troughs dark
+      b.strokeStyle = dy === 0 ? '#3c3c3c' : '#c4c4c4';
+      b.lineWidth = lw + 1.2;
+      b.beginPath();
+      for (let x = -4; x <= size + 4; x += 8) { const y = wave(x) + dy * 0.7; if (x === -4) b.moveTo(x, y); else b.lineTo(x, y); }
+      b.stroke();
+    }
+  }
+
+  // Fine grain speckle (quartz glints in the albedo, micro-relief in the bump)
+  for (let i = 0; i < 6000; i++) {
+    const x = rng() * size, y = rng() * size, s = rng() > 0.86 ? 2 : 1;
+    a.fillStyle = rng() > 0.5 ? 'rgba(255,244,214,0.10)' : 'rgba(70,44,18,0.12)';
+    a.fillRect(x, y, s, s);
+    b.fillStyle = rng() > 0.5 ? 'rgba(255,255,255,0.16)' : 'rgba(0,0,0,0.16)';
+    b.fillRect(x, y, s, s);
+  }
+  // A few scattered pebbles with cast shadows
+  for (let i = 0; i < 46; i++) {
+    const x = rng() * size, y = rng() * size, rad = 1.5 + rng() * 3;
+    a.fillStyle = 'rgba(60,42,26,0.35)';
+    a.beginPath(); a.arc(x + 1, y + 1.4, rad, 0, Math.PI * 2); a.fill();
+    a.fillStyle = tone === 'red' ? '#8a5a3a' : '#9c8870';
+    a.beginPath(); a.arc(x, y, rad, 0, Math.PI * 2); a.fill();
+  }
+
+  const map = configureTex(new THREE.CanvasTexture(albC), { srgb: true, repeat, anisotropy: 8 });
+  const roughnessMap = configureTex(new THREE.CanvasTexture(roughC), { srgb: false, repeat, anisotropy: 8 });
+  const bumpMap = configureTex(new THREE.CanvasTexture(bumpC), { srgb: false, repeat, anisotropy: 8 });
+  return { map, roughnessMap, bumpMap, dispose: () => { map.dispose(); roughnessMap.dispose(); bumpMap.dispose(); } };
+}

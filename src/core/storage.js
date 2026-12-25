@@ -34,7 +34,8 @@ function defaultState() {
     totalDriftXp: 0,
     soundOn: true,
     cameraMode: 0,
-    map: 'savanna',
+    map: 'savanna', // last played map (used for menu preview + stats)
+    mapMode: 'random', // 'random' | map id — an explicit manual pick; Random is the default
     botDifficulty: 'medium', // easy | medium | hard | ultra
     quests: {}, // id -> { p: progress, tier, done }
     questsClaimed: 0, // how many quest tiers have been claimed all-time
@@ -58,6 +59,8 @@ class Storage {
       const merged = { ...defaultState(), ...parsed, bestTimes: { ...emptyBestTimes(), ...(parsed.bestTimes || {}) } };
       // Drop unknown / retired map ids saved by older builds
       if (!MAP_IDS.includes(merged.map)) merged.map = 'savanna';
+      // Manual route only applies when the player explicitly chose a map; otherwise Random stays in charge
+      merged.mapMode = merged.mapMode === 'random' || MAP_IDS.includes(merged.mapMode) ? merged.mapMode : 'random';
       // Older saves have no tyre list — keep the stock tyre available
       const rimIds = RIMS.map((r) => r.id);
       const tireIds = TIRES.map((t) => t.id);
@@ -318,6 +321,20 @@ class Storage {
   setMap(mapId) {
     this.state.map = MAP_IDS.includes(mapId) ? mapId : 'savanna';
     this.save();
+  }
+
+  /** Route mode: 'random' (a fresh map every race) or an explicit map id. Never stale: Random wins. */
+  setMapMode(mode) {
+    if (mode === 'random') this.state.mapMode = 'random';
+    else if (MAP_IDS.includes(mode)) { this.state.mapMode = mode; this.state.map = mode; }
+    else this.state.mapMode = 'random';
+    this.save();
+    return this.state.mapMode;
+  }
+
+  /** The manually chosen map id, or null when Random is selected. */
+  manualMap() {
+    return this.state.mapMode !== 'random' && MAP_IDS.includes(this.state.mapMode) ? this.state.mapMode : null;
   }
 
   setBotDifficulty(id) {

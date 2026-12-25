@@ -1,6 +1,8 @@
 // Hash-based router for static GitHub Pages hosting (index.html#/menu, #/garage, ...).
 
-const VALID_ROUTES = ['menu', 'garage', 'pass', 'online', 'race'];
+// Every top-nav destination must be listed here: a missing route silently falls back to 'menu',
+// which is exactly why the Shop and Quests tabs used to do nothing when clicked.
+export const VALID_ROUTES = ['menu', 'garage', 'shop', 'quests', 'pass', 'online', 'race'];
 
 export function parseRoute() {
   const raw = (location.hash || '#/menu').replace(/^#\/?/, '');

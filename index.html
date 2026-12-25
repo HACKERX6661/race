@@ -5,9 +5,50 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <meta name="theme-color" content="#070b13" />
     <title>Horizon Drive 3D — Savanna &amp; Tokyo WebGL2 Racing</title>
+    <!-- Boot loading screen (inline critical CSS: paints before the stylesheet/bundle arrive) -->
+    <style>
+      html, body { margin: 0; background: #05080f; }
+      body.booting { overflow: hidden; }
+      #boot-screen {
+        position: fixed; inset: 0; z-index: 9999; display: flex; align-items: center; justify-content: center;
+        background: radial-gradient(1100px 680px at 50% 36%, #17253f 0%, #0a1222 46%, #05080f 100%);
+        color: #f4f7fb; padding: 24px;
+        font-family: "Barlow Condensed", "Arial Narrow", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        transition: opacity .6s ease, visibility .6s ease;
+      }
+      #boot-screen.is-out { opacity: 0; visibility: hidden; pointer-events: none; }
+      .boot-card { width: min(540px, 88vw); display: flex; flex-direction: column; gap: 14px; }
+      .boot-sub { font-size: 12px; letter-spacing: .26em; text-transform: uppercase; color: #93a3bd; }
+      .boot-mark { font-size: clamp(38px, 8vw, 64px); font-weight: 800; letter-spacing: .035em; line-height: .92; text-transform: uppercase; }
+      .boot-mark span { color: #ff8a1f; }
+      .boot-track { height: 8px; border-radius: 99px; background: rgba(255, 255, 255, .09); overflow: hidden; margin-top: 6px; }
+      #boot-fill { height: 100%; width: 5%; border-radius: 99px; background: linear-gradient(90deg, #ff6a00, #ffb347); box-shadow: 0 0 18px rgba(255, 138, 31, .55); transition: width .45s cubic-bezier(.2, .7, .2, 1); }
+      .boot-row { display: flex; justify-content: space-between; align-items: center; gap: 14px; font-size: 13px; letter-spacing: .1em; text-transform: uppercase; color: #c9d3e4; }
+      .boot-row .boot-state { display: inline-flex; align-items: center; gap: 9px; min-width: 0; }
+      #boot-step { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      #boot-pct { font-variant-numeric: tabular-nums; font-weight: 800; color: #ffb347; }
+      .boot-spin { flex: none; width: 13px; height: 13px; border-radius: 50%; border: 2px solid rgba(255, 255, 255, .16); border-top-color: #ff8a1f; animation: bootspin .8s linear infinite; }
+      .boot-tip { font-size: 12px; line-height: 1.5; letter-spacing: .03em; color: #74829b; }
+      @keyframes bootspin { to { transform: rotate(360deg); } }
+      @media (prefers-reduced-motion: reduce) { .boot-spin { animation: none; } #boot-fill { transition: none; } #boot-screen { transition: none; } }
+    </style>
     <link rel="stylesheet" href="./src/style.css" />
+    <link rel="stylesheet" href="./src/finishCine.css" />
   </head>
-  <body>
+  <body class="booting">
+    <!-- Boot loading screen: visible from the very first paint; removed by src/ui/loading.js once boot() finishes -->
+    <div id="boot-screen" class="is-active" role="status" aria-live="polite" aria-label="Loading Horizon Drive 3D">
+      <div class="boot-card">
+        <div class="boot-sub">Horizon Drive 3D</div>
+        <div class="boot-mark">HORIZON<span>DRIVE</span></div>
+        <div class="boot-track" aria-hidden="true"><div id="boot-fill"></div></div>
+        <div class="boot-row">
+          <span class="boot-state"><i class="boot-spin" aria-hidden="true"></i><span id="boot-step">Loading engine…</span></span>
+          <span id="boot-pct">0%</span>
+        </div>
+        <div class="boot-tip">Preloading routes, cars, renderer and shaders — the game opens as soon as everything is ready.</div>
+      </div>
+    </div>
     <div id="app-shell">
       <!-- Real WebGL2 three.js viewport (no Canvas 2D fallback) -->
       <div id="webgl-mount" aria-label="Horizon Drive 3D WebGL2 viewport"></div>
@@ -30,6 +71,8 @@
         <nav class="nav-tabs" aria-label="Main sections">
           <button class="nav-tab" data-route="menu" type="button">Drive</button>
           <button class="nav-tab" data-route="garage" type="button">Garage</button>
+          <button class="nav-tab" data-route="shop" type="button">Shop</button>
+          <button class="nav-tab" data-route="quests" type="button">Quests <span id="quests-badge" class="nav-badge hidden">0</span></button>
           <button class="nav-tab" data-route="pass" type="button">Horizon Pass</button>
           <button class="nav-tab" data-route="online" type="button">Online</button>
         </nav>
@@ -48,6 +91,8 @@
             <span class="chip-label">Credits</span>
             <span id="chip-credits" class="chip-value">12,500</span>
           </div>
+          <button id="btn-account" class="account-btn" type="button" aria-label="Log in or sign up" title="Account"><span class="acc-dot" aria-hidden="true"></span><span id="account-name">Log In</span></button>
+          <button id="btn-settings" class="settings-btn" type="button" aria-label="Settings" title="Settings"><span aria-hidden="true">⚙</span><span class="settings-btn-text">Settings</span></button>
           <button id="btn-dev-entry" class="dev-entry" type="button" aria-label="Developer access" title="Developer access">DEV</button>
         </div>
       </header>
@@ -180,14 +225,30 @@
           </div>
         </div>
 
-        <!-- Bottom-center controls hint & nitro pill -->
+        <!-- Bottom-center controls hint, turbo boost gauge & key hints -->
         <div class="hud-bottomcenter">
+          <div id="boost-gauge" class="boost-gauge" data-state="ready" role="meter" aria-label="Turbo boost">
+            <div class="boost-head">
+              <span class="boost-label">TURBO <kbd>Shift</kbd></span>
+              <span id="boost-state" class="boost-state">READY</span>
+              <span id="boost-pct" class="boost-pct">65%</span>
+            </div>
+            <div class="boost-track">
+              <div id="boost-fill" class="boost-fill"></div>
+              <div id="boost-spool" class="boost-spool"></div>
+              <div class="boost-ticks"></div>
+            </div>
+            <div class="boost-chips">
+              <span id="boost-chip-free" class="boost-chip free">FREE BOOST</span>
+              <span id="boost-chip-over" class="boost-chip over">OVERCHARGE</span>
+            </div>
+          </div>
           <div class="hud-dark-keys">
             <span><kbd>W</kbd><kbd>↑</kbd> Gas</span>
             <span><kbd>A</kbd><kbd>D</kbd> Steer</span>
             <span><kbd>S</kbd> Brake</span>
-            <span><kbd>Space</kbd> Nitro</span>
-            <span><kbd>Shift</kbd> Drift</span>
+            <span><kbd>Shift</kbd> Turbo</span>
+            <span><kbd>Space</kbd> Drift</span>
             <span><kbd>C</kbd> Camera</span>
           </div>
         </div>
@@ -214,7 +275,7 @@
         <div class="touch-group touch-pedals">
           <button id="touch-drift" class="touch-btn touch-small" type="button">Drift</button>
           <button id="touch-brake" class="touch-btn touch-secondary" type="button">Brake</button>
-          <button id="touch-nitro" class="touch-btn touch-nitro" type="button">Nitro</button>
+          <button id="touch-nitro" class="touch-btn touch-nitro" type="button">Boost</button>
           <button id="touch-gas" class="touch-btn touch-primary" type="button">Gas</button>
         </div>
       </div>
@@ -252,8 +313,8 @@
           </div>
 
           <div class="hero-cards">
-            <div id="map-select-grid" class="map-select-grid map-select-grid-6" role="group" aria-label="Choose route">
-              <!-- Route cards are rendered from MAPS in src/core/catalog.js -->
+            <div id="map-select-grid" class="map-select-grid map-select-grid-many" role="group" aria-label="Choose route">
+              <!-- Route library (17 routes: 5 handcrafted + 12 dedicated biome routes) rendered from MAPS in src/core/catalog.js -->
             </div>
 
             <div class="active-car-card glass-card">
@@ -475,12 +536,26 @@
       <!-- Impact flash shown briefly on hard crashes (purely cosmetic) -->
       <div id="crash-flash" class="crash-flash" aria-hidden="true"></div>
 
+      <!-- Finish cinematic banner: big result card over the multi-angle finish camera cut -->
+      <div id="finish-cine" class="finish-cine hidden" aria-live="polite"></div>
+
       <!-- ===================== PAUSE OVERLAY ===================== -->
       <div id="pause-overlay" class="modal-overlay hidden">
         <div class="modal-card glass-panel">
           <span class="tiny-label">Session paused</span>
           <h2 class="panel-title">Paused</h2>
+          <!-- Podium: filled in by main.js when the race results open -->
+          <div id="finish-podium" class="finish-podium hidden"></div>
           <div class="pause-summary" id="pause-summary"></div>
+          <!-- Race film: the heli-cam clip of the race that just finished (filled in by main.js) -->
+          <div id="film-box" class="film-box hidden">
+            <span class="tiny-label">Race film · multi-angle cut · slow-mo crash replays</span>
+            <video id="results-film" class="results-film" controls playsinline preload="metadata"></video>
+            <div class="film-row">
+              <a id="btn-film-download" class="btn-ghost btn-sm" href="#" download>Download film</a>
+              <span id="film-info" class="film-info"></span>
+            </div>
+          </div>
           <div class="modal-actions">
             <button id="btn-resume" class="btn-primary btn-full" type="button">Resume race</button>
             <button id="btn-restart" class="btn-ghost btn-full" type="button">Restart session</button>
@@ -496,6 +571,7 @@
           <span class="tiny-label">Renderer error</span>
           <h2 class="panel-title">WebGL2 required</h2>
           <p id="error-message" class="error-copy"></p>
+          <button id="error-dismiss" class="btn-primary error-dismiss" type="button">Continue to Shop, Quests &amp; Settings</button>
         </div>
       </div>
 

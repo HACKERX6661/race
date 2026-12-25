@@ -2,11 +2,22 @@
 import { storage } from './core/storage.js';
 import { CARS, PAINTS, FINISHES, SPOILERS, RIMS, TIRES, PASS_TIERS, MAPS, MAP_IDS, BOT_LEVELS, getBotLevel, getCar, getPaint, paintName } from './core/catalog.js';
 import { WEATHERS, pickWeather } from './world/weather.js';
+import { pickMapWeather, MAP_BIOME_GROUPS, routePreview } from './world/mapCatalog.js';
+import { SAVANNA_CONTROL_POINTS } from './world/savannaMap.js';
+import { TOKYO_CONTROL_POINTS } from './world/tokyoMap.js';
+import { FOREST_CONTROL_POINTS } from './world/forestMap.js';
+import { TOWN_CONTROL_POINTS } from './world/townMap.js';
+import { COAST_CONTROL_POINTS } from './world/coastMap.js';
 import { initRouter, navigate, parseRoute } from './core/router.js';
 import { GameAudio } from './core/audio.js';
 import { assets } from './world/assetLoader.js';
-import { GameEngine } from './game/gameEngine.js';
+import { GameEngine, FINISH_CINE_SECONDS } from './game/gameEngine.js';
+import { setLoading, finishLoading, hideLoading } from './ui/loading.js';
+import { preloadAll } from './core/preload.js';
 import { Multiplayer, normalizeCode } from './core/multiplayer.js';
+import { initPanels } from './ui/panels.js';
+import { createMapPicker } from './ui/mapPicker.js';
+import { settings } from './core/settings.js';
 
 const $ = (id) => document.getElementById(id);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -22,7 +33,7 @@ const ui = {
 let assetsOk = true;
 let mpBroken = false;
 
-const VIEW_IDS = { menu: 'view-menu', garage: 'view-garage', pass: 'view-pass', online: 'view-online' };
+const VIEW_IDS = { menu: 'view-menu', garage: 'view-garage', shop: 'view-shop', quests: 'view-quests', pass: 'view-pass', online: 'view-online' };
 
 let engine = null;
 let audio = null;
@@ -88,6 +99,8 @@ function updateLobbyUi() {
   }
 }
 let activeRace = null; // { online, mapId }
+let panels = null; // Shop / Quests / Account / Settings UI (src/ui/panels.js)
+let raceStats = { crashes: 0, shortcuts: 0, nitro: 0 }; // per-race counters fed to the quest system
 let overlayMode = null; // 'pause' | 'finish'
 let bannerTimer = 0;
 let lastDebugUpdate = 0;
@@ -183,8 +196,11 @@ function currentCarSpec() {
 }
 
 function lookForCar(carId) {
-  // getCustomization already resolves saved rims + tyres against the owned lists
-  return storage.getCustomization(carId);
+  // getCustomization already resolves saved rims + tyres against the owned lists.
+  // The car's modular kit (proportions + livery) rides along so every roster car looks distinct.
+  const look = storage.getCustomization(carId);
+  const car = getCar(carId);
+  return { ...look, kit: car && car.kit ? car.kit : null };
 }
 
 function isTouchDevice() {
@@ -206,31 +222,40 @@ function renderProfileStrip() {
   if (gc) setText(gc, s.credits.toLocaleString());
 }
 
+// ---- Drive route library: 5 handcrafted routes + 12 dedicated biome routes (one per biome) ----
+// The picker (src/ui/mapPicker.js) owns the Random card, the biome filter chips and the compact
+// scrollable grid; the header label always shows the active selection, even behind another filter.
+// Route-shape previews: every route card draws its real loop. Generated routes carry normalised
+// points in the catalog; the five handcrafted routes use their actual control-point lists.
+const HANDCRAFT_POINTS = {
+  savanna: SAVANNA_CONTROL_POINTS, tokyo: TOKYO_CONTROL_POINTS, forest: FOREST_CONTROL_POINTS,
+  town: TOWN_CONTROL_POINTS, coast: COAST_CONTROL_POINTS,
+};
+const PICKER_MAPS = MAPS.map((m) => (m.preview || !HANDCRAFT_POINTS[m.id]
+  ? m
+  : { ...m, preview: routePreview(HANDCRAFT_POINTS[m.id]) }));
+
+const mapPicker = createMapPicker({
+  grid: $('map-select-grid'),
+  maps: PICKER_MAPS,
+  groups: MAP_BIOME_GROUPS,
+  esc: escapeHtml,
+  getManual: () => storage.manualMap(),
+  onSelect: (id) => selectMap(id),
+});
+
 function renderMapCards() {
-  const grid = $('map-select-grid');
-  if (!grid) return;
-  if (!grid.children.length) {
-    grid.innerHTML = MAPS.map((m) => `
-      <button id="map-card-${m.id}" class="map-card" type="button" data-map="${m.id}">
-        <div class="map-card-visual ${m.visual}">
-          <div class="map-badge">${m.badge}</div>
-        </div>
-        <div class="map-card-body">
-          <div class="map-card-title">${m.name}</div>
-          <p>${m.desc}</p>
-          <div class="map-tags">${m.tags.map((t) => `<span>${t}</span>`).join('')}</div>
-        </div>
-      </button>`).join('');
-  }
+  mapPicker.build();
 }
 
 function selectMap(mapId) {
-  if (!MAP_IDS.includes(mapId)) return;
-  storage.setMap(mapId);
+  // 'random' is a first-class route mode; an unknown value falls back to Random (never a stale map)
+  const mode = mapId === 'random' || MAP_IDS.includes(mapId) ? mapId : 'random';
+  storage.setMapMode(mode);
   renderMenuView();
   if (engine && engine.mode !== 'race') {
     try {
-      engine.loadMap(mapId);
+      engine.loadMap(storage.manualMap() || (MAP_IDS.includes(storage.state.map) ? storage.state.map : 'savanna'));
       engine.showMenu(menuArgs());
     } catch (err) {
       console.warn('[map] switch failed', err);
@@ -241,13 +266,8 @@ function selectMap(mapId) {
 function renderMenuView() {
   const car = currentCarSpec();
   renderMapCards();
-  const current = MAP_IDS.includes(storage.state.map) ? storage.state.map : 'savanna';
-  const active = MAPS.find((m) => m.id === current) || MAPS[0];
-  setText($('hero-map-tag'), active.tag);
-  for (const m of MAPS) {
-    const el = $(`map-card-${m.id}`);
-    if (el) el.classList.toggle('active', m.id === current);
-  }
+  const active = mapPicker.refresh();
+  setText($('hero-map-tag'), active ? active.tag : 'RANDOM ROUTE · MAP + WEATHER ROLLED EVERY RACE');
   setText($('menu-active-car'), car.name);
   const grid = $('menu-car-stats');
   const stats = [
@@ -290,10 +310,29 @@ function applyCarLookLive(carId) {
 // Garage
 // =====================================================================
 
+/**
+ * Cars shown in the garage "Collection" list: the six catalogue hero cars, followed by every
+ * other car the player owns — whether bought in the Car Shop or unlocked from card packs.
+ * (The shop sells the full roster, so the list has to come from ownedCars, not just CARS.)
+ */
+function garageListCars() {
+  const out = CARS.slice();
+  const seen = new Set(out.map((c) => c.id));
+  // Newest purchase first for the roster cars
+  for (let i = storage.state.ownedCars.length - 1; i >= 0; i--) {
+    const id = storage.state.ownedCars[i];
+    if (seen.has(id)) continue;
+    const c = getCar(id);
+    if (c && c.id === id) { seen.add(id); out.push(c); }
+  }
+  return out;
+}
+
 function renderGarage() {
   const list = $('garage-car-list');
   list.innerHTML = '';
-  for (const car of CARS) {
+  const garaged = garageListCars();
+  for (const car of garaged) {
     const owned = storage.ownsCar(car.id);
     const isActive = storage.state.selectedCar === car.id;
     const btn = document.createElement('button');
@@ -519,6 +558,30 @@ function handleGarageAction() {
 // Horizon Pass
 // =====================================================================
 
+function announcePanelQuests(list) {
+  for (const q of list || []) {
+    pushToast({ kind: 'credits', icon: '★', title: `Quest complete: ${q.title}`, text: `Claim +${q.reward.toLocaleString()} cr · ${q.xp || 0} XP on the Quests page.`, ms: 4200 });
+  }
+}
+
+// =====================================================================
+// Settings → runtime effects (accessibility class, audio gains, engine sensitivity)
+// =====================================================================
+function applySettings(s) {
+  if (!s) return;
+  document.body.classList.toggle('epilepsy-safe', !!s.epilepsy);
+  try {
+    if (audio && typeof audio.setVolumes === 'function') {
+      audio.setVolumes({ master: s.volumes.master, music: s.volumes.music, engine: s.volumes.engine, sfx: s.volumes.sfx, weather: s.volumes.weather });
+    }
+  } catch (err) { console.warn('[settings] audio apply failed', err); }
+  if (engine) {
+    engine.steerSensitivity = s.steerSens;
+    engine.camSensitivity = s.camSens;
+    try { if (typeof engine.applyQuality === 'function') engine.applyQuality(s.quality, s.qualityPreset); } catch (err) { console.warn('[settings] quality apply failed', err); }
+  }
+}
+
 function announceQuests(list) {
   for (const q of list || []) {
     pushToast({ kind: 'credits', icon: '★', title: `Quest complete: ${q.name} (T${q.tier || 1})`, text: `${q.desc} — claim ${q.reward} cr on the Horizon Pass page, then the next tier begins.`, ms: 4200 });
@@ -643,7 +706,7 @@ function renderPass() {
 function onlineProfile() {
   const car = currentCarSpec();
   const look = lookForCar(car.id);
-  return { style: car.modelStyle, paint: look.paint, mapId: storage.state.map };
+  return { style: car.modelStyle, paint: look.paint, mapId: storage.manualMap() || (MAP_IDS.includes(storage.state.map) ? storage.state.map : 'savanna') };
 }
 
 function setOnlineStatus(text, kind = '') {
@@ -765,6 +828,43 @@ function buildTachTicks() {
   } catch { /* keep fallbacks */ }
 }
 
+const boostUi = { state: '', pct: '', chipFree: null, chipOver: null, boosting: null };
+
+/** Bottom-centre turbo gauge: nitro tank fill + boost pressure (spool) overlay + state label. */
+function updateBoostGauge(hud) {
+  const gauge = $('boost-gauge');
+  if (!gauge) return;
+  const nitro = Math.max(0, Math.min(1, hud.nitro || 0));
+  const spool = Math.max(0, Math.min(1, hud.spool || 0));
+  const bar = Math.max(0, hud.boostBar || 0); // real gauge pressure from the turbo model
+  const overT = hud.overcharge || 0;
+  const freeT = hud.freeBoost || 0;
+  const fill = $('boost-fill');
+  if (fill) fill.style.width = `${(nitro * 100).toFixed(1)}%`;
+  const spoolEl = $('boost-spool');
+  if (spoolEl) {
+    spoolEl.style.width = `${(spool * 100).toFixed(1)}%`;
+    spoolEl.style.opacity = spool > 0.01 ? '1' : '0';
+  }
+  let state = 'READY', cls = 'ready';
+  if (overT > 0) { state = `OVERCHARGE ${overT.toFixed(1)}s`; cls = 'over'; }
+  else if (hud.boosting) { state = `${spool > 0.92 ? 'BOOST' : 'SPOOL'} ${bar.toFixed(1)} bar`; cls = 'active'; }
+  else if (bar > 0.12) { state = `BLOW-OFF ${bar.toFixed(1)} bar`; cls = 'active'; }
+  else if (freeT > 0) { state = `FREE BOOST ${freeT.toFixed(1)}s`; cls = 'free'; }
+  else if (nitro < 0.05) { state = 'EMPTY'; cls = 'empty'; }
+  if (gauge.dataset.state !== cls) gauge.dataset.state = cls;
+  const stateEl = $('boost-state');
+  if (stateEl && boostUi.state !== state) { boostUi.state = state; stateEl.textContent = state; }
+  const pct = `${Math.round(nitro * 100)}%`;
+  const pctEl = $('boost-pct');
+  if (pctEl && boostUi.pct !== pct) { boostUi.pct = pct; pctEl.textContent = pct; }
+  const boosting = !!hud.boosting;
+  if (boostUi.boosting !== boosting) { boostUi.boosting = boosting; gauge.classList.toggle('boosting', boosting); }
+  const chipFree = $('boost-chip-free'), chipOver = $('boost-chip-over');
+  if (chipFree) chipFree.classList.toggle('on', freeT > 0 && overT <= 0);
+  if (chipOver) chipOver.classList.toggle('on', overT > 0);
+}
+
 function updateTach(hud) {
   const rpm = Math.max(0, Math.min(1, hud.rpm));
   const needle = $('tach-needle');
@@ -836,7 +936,7 @@ function updateMinimapDots(hud) {
 // when the state or the countdown text actually changes, so this stays cheap every frame.
 let routeWarnKey = '';
 let routeWarnSub = '';
-function updateRouteWarning(state, offLeft = 0) {
+function updateRouteWarning(state, offLeft = 0, missedLeft = 0) {
   const el = $('hud-warning');
   if (!el) return;
   const key = state || '';
@@ -852,14 +952,17 @@ function updateRouteWarning(state, offLeft = 0) {
     routeWarnKey = key;
     routeWarnSub = '';
     const off = key === 'off';
-    setText($('hud-warning-title'), off ? 'OFF TRACK' : 'WRONG WAY');
+    setText($('hud-warning-title'), off ? 'OFF TRACK' : key === 'gate' ? 'MISSED CHECKPOINT' : 'WRONG WAY');
     el.classList.toggle('hud-warning-off', off);
     el.classList.remove('hidden');
   }
-  // Off-track: live countdown of the barrier-breach grace (3.0 s → 0.0 s)
+  // Off-track: live countdown of the barrier-breach grace (3.0 s → 0.0 s); a missed checkpoint has
+  // its own, longer countdown (going back through the gate resets it — reversing pauses it)
   const sub = key === 'off'
     ? (offLeft > 0 ? `Off the road — back in ${offLeft.toFixed(1)}s` : 'Return to the road')
-    : 'Turn around and follow the road';
+    : key === 'gate'
+      ? `Go back through the checkpoint — ${Math.max(0, missedLeft).toFixed(1)}s`
+      : 'Turn around and follow the road';
   if (sub !== routeWarnSub) {
     routeWarnSub = sub;
     setText($('hud-warning-sub'), sub);
@@ -883,6 +986,7 @@ function updateHud(hud, dt) {
   }
 
   updateTach(hud);
+  updateBoostGauge(hud);
 
   const chip = $('hud-drift-chip');
   chip.classList.toggle('active', !!hud.drifting);
@@ -890,7 +994,7 @@ function updateHud(hud, dt) {
   setText($('hud-drift-score'), `+${hud.driftXp} XP`);
   const wetChip = $('hud-wet-chip');
   if (wetChip) wetChip.classList.toggle('hidden', (hud.wet || 0) < 0.25);
-  updateRouteWarning(hud.wrongWay, hud.offRoadLeft);
+  updateRouteWarning(hud.wrongWay, hud.offRoadLeft, hud.missedLeft || 0);
 
   // Damage bar (0 = wrecked, 100 = pristine)
   const maxHp = hud.maxHealth || 100;
@@ -956,19 +1060,27 @@ function launchRace(opts = {}) {
   goTimer = 0;
   hideCountdown();
 
-  // Random map + random weather for every new race; a wreck restart replays the same level and weather
+  // Route: online start opts / dev override first, then an explicit manual pick, else Random.
+  // A stale manual selection can never override Random because mapMode is the single source of truth.
   let mapId = o.mapId || devForce.mapId;
   if (!MAP_IDS.includes(mapId)) {
-    const pool = MAP_IDS.filter((m) => m !== lastRaceMap);
-    mapId = pool[Math.floor(Math.random() * pool.length)] || MAP_IDS[0];
+    const manual = storage.manualMap();
+    if (manual) mapId = manual;
+    else {
+      const pool = MAP_IDS.filter((m) => m !== lastRaceMap);
+      mapId = pool[Math.floor(Math.random() * pool.length)] || MAP_IDS[0];
+    }
   }
   lastRaceMap = mapId;
   try { storage.state.map = mapId; } catch { /* storage protects itself */ }
-  const weatherId = o.weather || devForce.weather || pickWeather(activeWeather ? activeWeather.id : null);
+  // Generated routes carry a per-biome weather pool (rain in the neon city, dust in the dunes,
+  // fog on alpine passes…); handcrafted maps keep the global weather pick.
+  const weatherId = o.weather || devForce.weather || pickMapWeather(mapId, activeWeather ? activeWeather.id : null) || pickWeather(activeWeather ? activeWeather.id : null);
   const botDifficulty = effectiveBotLevel();
   const botLevel = getBotLevel(botDifficulty);
   activeWeather = { id: weatherId };
   activeRace = { online, mapId, weather: weatherId, botDifficulty };
+  raceStats = { crashes: 0, shortcuts: 0, nitro: 0 };
   if (mp && mp.isHost) hostPick = { mapId, weather: weatherId };
 
   hideOverlay();
@@ -1020,6 +1132,7 @@ function launchRace(opts = {}) {
 }
 
 function leaveRace() {
+  endFreeLook();
   ui.hud.classList.add('hidden');
   $('touch-controls').classList.add('hidden');
   ui.speedlines.classList.remove('active');
@@ -1045,11 +1158,17 @@ function resetInputState() {
 function togglePause(force) {
   if (!engine || engine.mode !== 'race' || !engine.race) return;
   const finished = engine.race.player.finished;
-  if (finished) return;
+  if (finished) {
+    // During the finish cinematic the pause button / Esc skips straight to the results
+    if (overlayMode === 'cine') skipFinishCine();
+    return;
+  }
   const next = typeof force === 'boolean' ? force : !engine.paused;
+  if (next) endFreeLook();
   engine.paused = next;
   if (next) {
     overlayMode = 'pause';
+    hideFilmBox(); // the pause panel is not the results panel
     $('pause-overlay').classList.remove('hidden');
     $('pause-overlay').querySelector('.tiny-label').textContent = 'Session paused';
     $('pause-overlay').querySelector('.panel-title').textContent = 'Paused';
@@ -1064,20 +1183,157 @@ function togglePause(force) {
   }
 }
 
+// ---------- race film (the heli-cam clip that is shown when a race ends) ----------
+let filmPending = null; // clip that finished recording before the results panel was ready
+
+/** Clear the film from the results panel (stops playback, drops the source, hides the box). */
+function hideFilmBox() {
+  filmPending = null;
+  const box = $('film-box');
+  const vid = $('results-film');
+  if (vid) {
+    try { vid.pause(); } catch { /* ignore */ }
+    vid.removeAttribute('src');
+    try { vid.load(); } catch { /* ignore */ }
+  }
+  const dl = $('btn-film-download');
+  if (dl) dl.setAttribute('href', '#');
+  if (box) box.classList.add('hidden');
+}
+
+/** Put a finished race clip on the results panel: player + download link. */
+function showFilm(info) {
+  const box = $('film-box');
+  const vid = $('results-film');
+  if (!box || !vid || !info || !info.url) return;
+  filmPending = null;
+  vid.src = info.url;
+  try { vid.load(); } catch { /* ignore */ }
+  const dl = $('btn-film-download');
+  if (dl) {
+    dl.href = info.url;
+    dl.setAttribute('download', info.filename || 'horizon-race-film.webm');
+  }
+  const meta = $('film-info');
+  if (meta) {
+    const secs = info.seconds ? `${Number(info.seconds).toFixed(1)} s` : '';
+    const size = info.sizeMB ? `${info.sizeMB} MB` : '';
+    meta.textContent = [secs, size, info.ext ? String(info.ext).toUpperCase() : ''].filter(Boolean).join(' · ');
+  }
+  box.classList.remove('hidden');
+}
+
+// ---------- finish presentation: cinematic banner, then the podium on the results panel ----------
+let finishCineTimer = 0;
+let finishCineRes = null;   // result waiting for the cinematic to play out
+let finishCineRace = null;  // engine.race the cinematic belongs to (guards against restarts)
+
+function hidePodium() {
+  const pod = $('finish-podium');
+  if (pod) { pod.classList.add('hidden'); pod.innerHTML = ''; }
+}
+
+/** Stop the finish cinematic (timer + banner) without touching the results panel. */
+function cancelFinishCine() {
+  if (finishCineTimer) { clearTimeout(finishCineTimer); finishCineTimer = 0; }
+  finishCineRes = null;
+  finishCineRace = null;
+  const el = $('finish-cine');
+  if (el) { el.classList.add('hidden'); el.innerHTML = ''; }
+}
+
+/** Big result banner shown over the multi-angle finish camera cut. */
+function showFinishCineBanner(res) {
+  const el = $('finish-cine');
+  if (!el) return;
+  const cls = res.pos <= 3 ? `pos-${res.pos}` : 'pos-out';
+  const medal = res.pos === 1 ? '🏆' : res.pos === 2 ? '🥈' : res.pos === 3 ? '🥉' : '🏁';
+  const label = res.pos === 1 ? 'Victory' : res.pos <= 3 ? 'Podium finish' : 'Race finish';
+  let carName = '';
+  try { carName = getCar(storage.state.selectedCar).name; } catch { /* catalogue fallback */ }
+  el.className = `finish-cine ${cls}`;
+  el.innerHTML =
+    `<div class="fc-pos">P${res.pos}<small>/ ${res.total}</small></div>` +
+    `<div class="fc-label">${medal} ${label}</div>` +
+    `<div class="fc-sub">${carName ? `<b>${escapeHtml(carName)}</b><span class="fc-sep"></span>` : ''}<span class="fc-time">${formatTime(res.time)}</span></div>` +
+    `<div class="fc-skip">Esc / Pause · skip to results</div>`;
+}
+
+/**
+ * Race finished → start the engine's multi-angle finish camera and show the result banner.
+ * When the cut sequence is over (or skipped) the results panel opens via handleFinish.
+ */
+function startFinishCine(res) {
+  endFreeLook();
+  resetInputState();
+  overlayMode = 'cine';
+  cancelFinishCine();
+  hidePodium();
+  finishCineRes = res;
+  finishCineRace = engine ? engine.race : null;
+  if (engine && engine.startFinishCine) engine.startFinishCine();
+  showFinishCineBanner(res);
+  finishCineTimer = setTimeout(() => {
+    finishCineTimer = 0;
+    if (overlayMode !== 'cine' || finishCineRes !== res) return;
+    if (engine && engine.race !== finishCineRace) { cancelFinishCine(); return; }
+    handleFinish(res);
+  }, Math.round(FINISH_CINE_SECONDS * 1000));
+}
+
+/** Skip the rest of the finish cinematic and open the results panel right away. */
+function skipFinishCine() {
+  if (overlayMode !== 'cine' || !finishCineRes) return;
+  const res = finishCineRes;
+  cancelFinishCine();
+  handleFinish(res);
+}
+
+/** Three-step podium on the results panel; the player's step is highlighted. */
+function renderPodium(res) {
+  const pod = $('finish-podium');
+  if (!pod) return;
+  const steps = [
+    { rank: 1, cls: 'p1', medal: '🥇' },
+    { rank: 2, cls: 'p2', medal: '🥈' },
+    { rank: 3, cls: 'p3', medal: '🥉' },
+  ];
+  const onPodium = res.pos >= 1 && res.pos <= 3;
+  let html = '';
+  for (const s of steps) {
+    const isYou = onPodium && res.pos === s.rank;
+    html += `<div class="fp-step ${s.cls}${isYou ? ' you' : ''}">` +
+      `<span class="fp-who">${isYou ? 'You' : 'Rival'}</span>` +
+      `<div class="fp-block"><span class="fp-medal">${s.medal}</span><span class="fp-rank">P${s.rank}</span>` +
+      `<span class="fp-time">${isYou ? formatTime(res.time) : '—'}</span></div></div>`;
+  }
+  if (!onPodium) html += `<div class="fp-note">You finished P${res.pos} — just off the podium.</div>`;
+  pod.innerHTML = html;
+  pod.classList.remove('hidden');
+}
+
 function hideOverlay() {
   $('pause-overlay').classList.add('hidden');
+  hideFilmBox();
+  hidePodium();
+  cancelFinishCine();
   overlayMode = null;
 }
 
 function handleFinish(res) {
+  endFreeLook();
+  cancelFinishCine();
+  hidePodium();
   overlayMode = 'finish';
   engine.paused = true;
   resetInputState();
 
+  hideFilmBox(); // stale clip from the previous race; the new film arrives via the 'film' event
   const prevBest = storage.state.bestTimes[res.mapId];
   const newBest = storage.setBestTime(res.mapId, res.time);
   announceQuests(storage.addQuest('races', 1));
   renderQuests();
+  announcePanelQuests(panels ? panels.trackRace(res, raceStats) : []);
   const xpGain = res.xp;
   const creditGain = res.credits;
   storage.addCredits(creditGain);
@@ -1089,7 +1345,8 @@ function handleFinish(res) {
   const overlay = $('pause-overlay');
   overlay.classList.remove('hidden');
   overlay.querySelector('.tiny-label').textContent = res.online ? 'Online race complete' : 'Race complete';
-  overlay.querySelector('.panel-title').textContent = res.pos === 1 ? 'P1 — Victory!' : `Finished P${res.pos}`;
+  overlay.querySelector('.panel-title').textContent = res.pos === 1 ? 'P1 — Victory!' : res.pos <= 3 ? `P${res.pos} — Podium!` : `Finished P${res.pos}`;
+  renderPodium(res);
   $('btn-resume').classList.add('hidden');
   $('btn-restart').textContent = 'Race again';
   const tierMsg = passRes.tiersGained > 0 ? `<br/>Horizon Pass: <strong>+${passRes.tiersGained} tier${passRes.tiersGained > 1 ? 's' : ''}</strong> reached — claim rewards!` : '';
@@ -1107,6 +1364,7 @@ function handleFinish(res) {
     `Drift XP: <strong>+${res.driftXp} XP</strong><br/>` +
     `Horizon Pass: <strong>+${xpGain.toLocaleString()} XP</strong><br/>` +
     `Credits: <strong>+${creditGain.toLocaleString()}</strong>${tierMsg}`;
+  if (filmPending) showFilm(filmPending); // clip already finalised before the panel opened
   if (audio) audio.playSplash(0.6);
 }
 
@@ -1124,9 +1382,16 @@ function flashCrash(intensity) {
   }, 140 + intensity * 180);
 }
 
+const PICKUP_UI = {
+  yellow: { icon: '⚡', banner: 'NITRO FUEL' },
+  blue: { icon: '🔵', banner: 'FREE BOOST' },
+  purple: { icon: '🟣', banner: 'OVERCHARGE' },
+};
+
 function handleEvent(ev) {
   if (!ev) return;
   if (ev.type === 'crash') {
+    raceStats.crashes += 1;
     const intensity = Math.max(0.1, Math.min(1, ev.intensity || 0.3));
     if (audio) audio.playCrash(intensity);
     flashCrash(intensity);
@@ -1140,6 +1405,20 @@ function handleEvent(ev) {
     }
   } else if (ev.type === 'wall') {
     if (audio) audio.playSplash(Math.min(1, 0.35 + ev.intensity));
+  } else if (ev.type === 'terrainHit') {
+    // Solid hillside: a short scrape, no crash, no damage
+    if (audio) audio.playSplash(Math.min(0.8, 0.2 + ev.speed * 0.012));
+    if (navigator.vibrate) { try { navigator.vibrate(25); } catch { /* unsupported */ } }
+  } else if (ev.type === 'obstacleHit') {
+    // Solid off-road scenery (tree, boulder, building): thud, brief shake — never damage
+    if (audio) audio.playSplash(Math.min(0.85, 0.25 + ev.speed * 0.014));
+    if (navigator.vibrate) { try { navigator.vibrate(18); } catch { /* unsupported */ } }
+  } else if (ev.type === 'finishCine') {
+    // Engine started the finish camera cut — the banner is already up (startFinishCine)
+  } else if (ev.type === 'barrier') {
+    // Guardrail torn open: metal crunch, a toast, and freedom to drive off through the gap
+    if (audio) audio.playCrash(Math.min(0.75, 0.3 + ev.speed * 0.02));
+    pushToast({ kind: 'warn', icon: '🚧', title: 'Guardrail smashed!', text: 'The barrier is torn open — the gap stays for this race.', ms: 1900 });
   } else if (ev.type === 'puddle') {
     // Wet gush + tyre hiss (silent until the first user gesture unlocks audio)
     if (audio) audio.playPuddleSplash(ev.intensity);
@@ -1202,6 +1481,7 @@ function handleEvent(ev) {
     }
     announceQuests(done);
   } else if (ev.type === 'shortcutFound') {
+    raceStats.shortcuts += 1;
     pushToast({ kind: 'credits', icon: '🗺', title: 'Secret shortcut found!', text: 'It is now drawn on your minimap for the rest of this race.', ms: 3400 });
     showBanner('SECRET SHORTCUT FOUND', 2000);
     announceQuests(storage.addQuest('shortcuts', 1));
@@ -1224,6 +1504,29 @@ function handleEvent(ev) {
       pendingOnlineStart = !!(activeRace && activeRace.online);
       launchRace(replay);
     }, 2600);
+  } else if (ev.type === 'boost') {
+    if (audio) audio.playBoost();
+    if (navigator.vibrate) { try { navigator.vibrate(14); } catch { /* unsupported */ } }
+  } else if (ev.type === 'blowoff') {
+    if (audio && audio.playBlowoff) audio.playBlowoff(ev.pressure || 0.7);
+  } else if (ev.type === 'film') {
+    // The heli-cam clip of the race is ready: show it on the results panel (or keep it until the
+    // panel opens — the clip can finalise a moment before or after the finish screen appears).
+    if (overlayMode === 'finish') showFilm(ev);
+    else filmPending = ev;
+  } else if (ev.type === 'backfire') {
+    if (audio) audio.playBackfire();
+  } else if (ev.type === 'pickup') {
+    if (audio) audio.playPickup(ev.kind);
+    const K = PICKUP_UI[ev.kind] || PICKUP_UI.yellow;
+    const extra = ev.kind === 'purple'
+      ? ` — slowed ${ev.rivals || 0} rival${ev.rivals === 1 ? '' : 's'}`
+      : '';
+    pushToast({ kind: 'xp', icon: K.icon, title: `${ev.label} canister!`, text: `${ev.effect}${extra}`, ms: 2000 });
+    if (navigator.vibrate) { try { navigator.vibrate(ev.kind === 'purple' ? [20, 30, 40] : 24); } catch { /* unsupported */ } }
+    if (ev.kind !== 'yellow') showBanner(`${K.banner} — ${ev.effect.toUpperCase()}`, 1500);
+  } else if (ev.type === 'weather') {
+    showBanner(`WEATHER CHANGE — ${String(ev.name || '').toUpperCase()}`, 2200);
   } else if (ev.type === 'finalLap') {
     showBanner('FINAL LAP — leave nothing on the table', 2200);
   }
@@ -1307,6 +1610,7 @@ function handleFrame(hud) {
   }
 
   if (hud.mode === 'race' && activeRace) {
+    if (hud.boosting) raceStats.nitro += 0.016;
     updateHud(hud, 0.016);
     // A newly discovered shortcut is drawn on the minimap from the moment the car enters it
     if (engine && engine.race && engine.race.shortcuts && minimap) {
@@ -1362,6 +1666,7 @@ function handleRoute(route) {
     return;
   }
   if (nav) nav.classList.remove('hidden');
+  if (panels) panels.onRoute(route);
 
   // Leaving race mode → back to menu attract scene
   if (engine && engine.mode === 'race') {
@@ -1380,6 +1685,10 @@ function handleRoute(route) {
   } else if (route === 'pass') {
     if (engine) engine.showMenu(menuArgs());
     renderPass();
+  } else if (route === 'shop') {
+    if (engine) engine.showMenu(menuArgs());
+  } else if (route === 'quests') {
+    if (engine) engine.showMenu(menuArgs());
   } else if (route === 'online') {
     if (engine) engine.showMenu(menuArgs());
     const nameInput = $('online-name');
@@ -1391,7 +1700,7 @@ function handleRoute(route) {
 
 function menuArgs() {
   const car = currentCarSpec();
-  return { mapId: storage.state.map, carSpec: car, look: lookForCar(car.id) };
+  return { mapId: storage.manualMap() || (MAP_IDS.includes(storage.state.map) ? storage.state.map : 'savanna'), carSpec: car, look: lookForCar(car.id) };
 }
 
 // =====================================================================
@@ -1428,15 +1737,7 @@ function bindMenu() {
     });
   }
 
-  // Route cards (rendered from MAPS): one delegated listener on the grid
-  const mapGrid = $('map-select-grid');
-  if (mapGrid) {
-    mapGrid.addEventListener('click', (e) => {
-      const card = e.target && e.target.closest ? e.target.closest('.map-card') : null;
-      if (!card || !card.dataset.map) return;
-      selectMap(card.dataset.map);
-    });
-  }
+  // Route cards / biome chips: one delegated listener lives inside the picker module.
 }
 
 function bindGarage() {
@@ -1751,8 +2052,8 @@ function bindKeyboard() {
     KeyS: 'brake', ArrowDown: 'brake',
     KeyA: 'left', ArrowLeft: 'left',
     KeyD: 'right', ArrowRight: 'right',
-    Space: 'nitro',
-    ShiftLeft: 'drift', ShiftRight: 'drift',
+    Space: 'drift', // Space = drift / handbrake
+    ShiftLeft: 'nitro', ShiftRight: 'nitro', // Shift = boost / nitro
   };
   const inRace = () => engine && engine.mode === 'race' && activeRace;
   const typing = (e) => {
@@ -1814,6 +2115,82 @@ function bindKeyboard() {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && engine && engine.mode === 'race' && !engine.paused) togglePause(true);
   });
+}
+
+// =====================================================================
+// Right-mouse free-look camera (Pointer Lock) + no browser context menu in a race
+// =====================================================================
+const freeLook = { on: false, locked: false };
+let freeLookCursor = null;
+
+function ensureFreeLookUi() {
+  if (freeLookCursor) return freeLookCursor;
+  const el = document.createElement('div');
+  el.id = 'fx-freelook';
+  el.className = 'fx-freelook hidden';
+  el.innerHTML = '<span class="fl-cursor" aria-hidden="true"></span><span class="fl-reticle" aria-hidden="true"></span><span class="fl-hint">FREE LOOK · release right mouse to return</span>';
+  $('app-shell').appendChild(el);
+  freeLookCursor = el;
+  return el;
+}
+
+function startFreeLook() {
+  if (!engine || !(engine.mode === 'race' && activeRace) || engine.paused) return;
+  const mount = $('webgl-mount');
+  freeLook.on = true;
+  ensureFreeLookUi().classList.remove('hidden');
+  engine.setFreeLook(true);
+  try {
+    const p = mount.requestPointerLock ? mount.requestPointerLock() : null;
+    if (p && typeof p.catch === 'function') p.catch(() => { freeLook.locked = false; });
+  } catch { freeLook.locked = false; }
+}
+
+function endFreeLook() {
+  if (!freeLook.on && !freeLook.locked) return;
+  freeLook.on = false;
+  freeLook.locked = false;
+  if (freeLookCursor) freeLookCursor.classList.add('hidden');
+  if (engine) engine.setFreeLook(false);
+  try { if (document.pointerLockElement) document.exitPointerLock(); } catch { /* already unlocked */ }
+}
+
+function bindFreeLook() {
+  const mount = $('webgl-mount');
+  // Never show the browser context menu on the game canvas (or anywhere during a live race)
+  mount.addEventListener('contextmenu', (e) => e.preventDefault());
+  document.addEventListener('contextmenu', (e) => {
+    if ((engine && engine.mode === 'race') || e.target === mount) e.preventDefault();
+  });
+  mount.addEventListener('pointerdown', (e) => {
+    if (e.button !== 2) return;
+    e.preventDefault();
+    startFreeLook();
+  });
+  window.addEventListener('pointerup', (e) => {
+    if (e.button === 2) endFreeLook();
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!freeLook.on || !engine) return;
+    if (document.pointerLockElement === mount || freeLookCursor) {
+      // Keep a custom on-screen cursor in sync (fallback when Pointer Lock is unavailable)
+      if (freeLookCursor && document.pointerLockElement !== mount) {
+        freeLookCursor.style.setProperty('--fx', e.clientX + 'px');
+        freeLookCursor.style.setProperty('--fy', e.clientY + 'px');
+      }
+      engine.addFreeLook(e.movementX || 0, e.movementY || 0);
+    }
+  });
+  document.addEventListener('pointerlockchange', () => {
+    freeLook.locked = document.pointerLockElement === mount;
+    if (!freeLook.locked && document.pointerLockElement === null) {
+      // Lock was released (Esc / tab switch) — drop back to the chase camera
+      freeLook.on = false;
+      if (freeLookCursor) freeLookCursor.classList.add('hidden');
+      if (engine) engine.setFreeLook(false);
+    }
+  });
+  window.addEventListener('blur', () => endFreeLook());
 }
 
 function bindTouch() {
@@ -2164,7 +2541,133 @@ function bindDev() {
 // Boot
 // =====================================================================
 
+// 2D interface bootstrap: top nav, menus, garage panels, shop, quests, account, settings, input
+// bindings and the router. Needs no WebGL, so it also runs when the 3D engine fails to start.
+function initUi() {
+  // UI bootstrap
+  buildTachTicks();
+  bindNav();
+  bindMenu();
+  bindGarage();
+  bindPass();
+  bindOnline();
+  bindHudButtons();
+  bindKeyboard();
+  bindFreeLook();
+  bindTouch();
+  bindDev();
+  panels = initPanels({
+    toast: (o) => pushToast(o),
+    banner: (t, ms) => showBanner(t, ms),
+    sfx: (i, card) => {
+      try {
+        if (!audio) return;
+        audio.unlock?.();
+        if (card.rarity === 'legendary') audio.playSplash?.(0.9);
+        else if (card.rarity === 'epic') audio.playSplash?.(0.65);
+        else audio.playUiTick?.();
+      } catch { /* silent */ }
+    },
+    onSettingsChange: applySettings,
+    onAccountChange: () => {
+      try { if (mp) mp.setProfile(onlineProfile(), storage.state.name); } catch { /* offline */ }
+      renderProfileStrip();
+      const nameInput = $('online-name');
+      if (nameInput) nameInput.value = storage.state.name;
+    },
+    onGarageChange: () => {
+      try {
+        renderMenuView();
+        if (currentRoute === 'garage' && engine) { garageCarId = storage.state.selectedCar; engine.showGarage(getCar(garageCarId), lookForCar(garageCarId)); renderGarage(); }
+      } catch (err) { console.warn('[shop] garage refresh failed', err); }
+    },
+    onPartsChange: () => {
+      try { if (engine && engine.mode === 'garage') engine.showGarage(getCar(garageCarId), lookForCar(garageCarId)); } catch { /* ignore */ }
+    },
+    onBalanceChange: () => { renderProfileStrip(); renderPass(); },
+  });
+  applySettings(settings.all);
+  renderProfileStrip();
+  renderMenuView();
+  renderGarage();
+  renderPass();
+  syncGarageCamTabs();
+  if (mpBroken) setOnlineStatus('Multiplayer is unavailable in this browser — solo play still works.', 'warn');
+  else setOnlineStatus('Not connected', '');
+
+  storage.subscribe(() => {
+    renderProfileStrip();
+  });
+
+  // Renderer-error panel can be dismissed to reach the 2D pages (Shop, Quests, Account, Settings)
+  const errDismiss = $('error-dismiss');
+  if (errDismiss) errDismiss.addEventListener('click', () => {
+    const ov = $('error-overlay');
+    if (ov) ov.classList.add('hidden');
+    if (parseRoute() !== 'shop') navigate('shop');
+  });
+
+  booted = true;
+  initRouter(handleRoute);
+
+  // If the user opened the page directly on #/race, start the race
+  if (engine && parseRoute() === 'race' && engine.mode !== 'race') launchRace();
+
+  const h = $('online-name');
+  if (h) h.value = storage.state.name;
+
+  // First user gesture unlocks audio
+  const unlock = () => {
+    if (audio) {
+      try { audio.unlock(); } catch { /* silent */ }
+    }
+    updateStatusPills();
+  };
+  window.addEventListener('pointerdown', unlock, { once: true });
+  window.addEventListener('keydown', unlock, { once: true });
+}
+
+// Routes built once behind the loading screen to compile their shaders (the 5 handcrafted maps +
+// 3 generated routes covering the land / sea / city material sets). Their compiled GPU programs
+// stay cached for the whole session.
+const ROUTE_WARMUP_IDS = ['savanna', 'tokyo', 'forest', 'town', 'coast', 'savanna-1', 'tropic-2', 'canal-1'];
+
+/** Build every shop tab once (hidden panel) so the first click on Shop has nothing left to create. */
+function warmShop() {
+  const tabs = Array.prototype.slice.call(document.querySelectorAll('#shop-tabs .shop-tab'));
+  if (!tabs.length) return;
+  for (const b of tabs) { try { b.click(); } catch { /* ignore */ } }
+  const first = tabs.find((b) => b.dataset.shopTab === 'cars') || tabs[0];
+  try { first.click(); } catch { /* ignore */ }
+}
+
+/** Surface an uncaught error / crash on the error overlay so it is never a silent freeze. */
+function showCrash(title, message) {
+  try {
+    const overlay = $('error-overlay');
+    if (!overlay) return;
+    const t = overlay.querySelector('.panel-title');
+    if (t) t.textContent = title;
+    setText($('error-message'), message);
+    overlay.classList.remove('hidden');
+  } catch { /* overlay is best-effort */ }
+}
+
+window.addEventListener('error', (e) => {
+  const msg = e && e.message ? String(e.message) : '';
+  if (!msg || /Script error/i.test(msg)) return;
+  const where = e && e.filename ? ` (${String(e.filename).split('/').pop()}:${e.lineno})` : '';
+  showCrash('Game error — please report this text', msg + where);
+});
+window.addEventListener('unhandledrejection', (e) => {
+  const r = e && e.reason;
+  const msg = r && r.message ? String(r.message) : String(r);
+  showCrash('Game error — please report this text', msg);
+});
+
 async function boot() {
+  // The loading screen is already on screen (static markup in index.html); drive its steps here.
+  setLoading(8, 'Checking 3D models…');
   // Optional GLB models (never fatal: a bad/missing model just falls back to procedural cars/trees)
   try {
     await assets.init();
@@ -2173,7 +2676,10 @@ async function boot() {
     assetsOk = false;
     console.warn('[assets] GLB manifest/loader failed — using procedural models', err);
   }
+  setLoading(32, assetsOk ? '3D models ready' : 'Using built-in 3D models');
   updateStatusPills();
+
+  setLoading(38, 'Preparing audio…');
 
   try {
     audio = new GameAudio();
@@ -2185,18 +2691,38 @@ async function boot() {
   setText($('btn-mute'), storage.state.soundOn ? 'Sound On' : 'Muted');
 
   // Strict WebGL2 engine boot
+  setLoading(44, 'Starting WebGL2 renderer…');
   try {
     engine = new GameEngine($('webgl-mount'));
   } catch (err) {
+    hideLoading(); // the renderer-error panel takes over from the loading screen
     showError(err && err.message ? err.message : String(err));
     renderProfileStrip();
+    // Shop, Quests, Account and Settings are pure 2D — keep them usable even without the 3D engine
+    try { initUi(); } catch (e2) { console.error('[ui] init failed', e2); }
     return;
   }
+  // A lost WebGL context (driver reset, GPU out of memory) must never look like a silent freeze:
+  // stop the film, tell the player, and let the browser try to restore the context.
+  try {
+    const cv = engine.renderer && engine.renderer.domElement;
+    if (cv) {
+      cv.addEventListener('webglcontextlost', (e) => {
+        try { e.preventDefault(); } catch { /* ignore */ }
+        if (engine.raceFilm) { try { engine.raceFilm.dispose(); } catch { /* ignore */ } engine.raceFilm = null; }
+        showCrash('Graphics context lost', 'The GPU reset the WebGL2 context (driver reset, GPU memory or a browser tab limit). The game tries to restore it — if the picture stays black, press Ctrl+F5 or reload the page.');
+      });
+      cv.addEventListener('webglcontextrestored', () => {
+        pushToast({ kind: 'xp', icon: '⚙', title: 'Graphics restored', text: 'The WebGL2 context is back.', ms: 3200 });
+      });
+    }
+  } catch { /* diagnostics only */ }
   engine.audio = audio;
   engine.onFrame = handleFrame;
-  engine.onFinish = handleFinish;
+  engine.onFinish = startFinishCine; // cinematic cut + banner, then handleFinish opens the results panel
   engine.onEvent = handleEvent;
   engine.start();
+  setLoading(58, 'Renderer ready');
 
   // Multiplayer — PeerJS is optional: if it fails to initialise, the game stays fully playable offline
   try {
@@ -2230,52 +2756,62 @@ async function boot() {
     mpBroken = true;
   }
   updateStatusPills();
+  setLoading(66, 'Building menus…');
 
-  // UI bootstrap
-  buildTachTicks();
-  bindNav();
-  bindMenu();
-  bindGarage();
-  bindPass();
-  bindOnline();
-  bindHudButtons();
-  bindKeyboard();
-  bindTouch();
-  bindDev();
-  renderProfileStrip();
-  renderMenuView();
-  renderGarage();
-  renderPass();
-  syncGarageCamTabs();
-  if (mpBroken) setOnlineStatus('Multiplayer is unavailable in this browser — solo play still works.', 'warn');
-  else setOnlineStatus('Not connected', '');
+  initUi();
+  setLoading(74, 'Preloading routes, cars & textures…');
 
-  storage.subscribe(() => {
-    renderProfileStrip();
-  });
+  // Full preload: while the loading screen is still up, everything the game can load up front is
+  // prepared — every route of the catalog, every car body style (fills the shared geometry /
+  // material / texture caches used by garage, shop and race) and the fonts. Nothing here is fatal:
+  // a failed piece simply stays lazy and loads the first time it is needed.
+  try {
+    await preloadAll({
+      onStep: (f, label) => setLoading(74 + f * 10, label),
+      onWarn: (msg, err) => console.warn('[preload] ' + msg, err || ''),
+      onWarmShop: warmShop,
+    });
+  } catch (err) {
+    console.warn('[preload] skipped', err);
+  }
 
-  booted = true;
-  initRouter(handleRoute);
-
-  // If the user opened the page directly on #/race, start the race
-  if (parseRoute() === 'race' && engine.mode !== 'race') launchRace();
-
-  const h = $('online-name');
-  if (h) h.value = storage.state.name;
-
-  // First user gesture unlocks audio
-  const unlock = () => {
-    if (audio) {
-      try { audio.unlock(); } catch { /* silent */ }
+  // Route shader preload: build the 5 handcrafted maps and 3 representative generated routes once
+  // and compile every material for day AND night. The compiled GPU programs stay cached for the
+  // session (their materials are kept alive), so choosing any route later needs no shader compile.
+  try {
+    if (engine) {
+      setLoading(84, 'Compiling route shaders…');
+      try {
+        if (typeof engine.warmupRouteShaders === 'function') {
+          engine.warmupRouteShaders(ROUTE_WARMUP_IDS, (f, label) => setLoading(84 + f * 4, label));
+        }
+      } catch (err) { console.warn('[boot] route shader warmup skipped', err); }
     }
-    updateStatusPills();
-  };
-  window.addEventListener('pointerdown', unlock, { once: true });
-  window.addEventListener('keydown', unlock, { once: true });
+  } catch (err) {
+    console.warn('[boot] route preload skipped', err);
+  }
+
+  // Shader warm-up: compile the race-only shaders (all weathers, day/night overlay, gates, canisters,
+  // chopper, stunts), then the visible menu scene, and render real menu frames while the loading
+  // screen is still up — so the reveal lands on the finished menu and the first race does not hitch.
+  try {
+    if (engine) {
+      setLoading(88, 'Compiling race shaders…');
+      try { if (typeof engine.warmupRaceShaders === 'function') engine.warmupRaceShaders(); } catch (err) { console.warn('[boot] race shader warmup skipped', err); }
+      setLoading(92, 'Compiling menu shaders…');
+      engine.warmup(3);
+    }
+    setLoading(97, 'Almost there…');
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  } catch (err) {
+    console.warn('[boot] warmup skipped', err);
+  }
+  finishLoading();
 }
 
 boot().catch((err) => {
   console.error(err);
+  hideLoading();
   showError(err && err.message ? err.message : String(err));
 });
 

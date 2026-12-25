@@ -1,8 +1,10 @@
 // High-detail procedural supercar builder with optional GLB override.
 // Convention: front of the car faces -Z, ground contact at Y = 0, width along X.
 import * as THREE from 'three';
+import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { assets } from './assetLoader.js';
 import { createCarbonTextures } from './textures.js';
+import { carShapeGeos, carProportions, hoodValleyY } from './carShape.js';
 import { RIMS, TIRES } from '../core/catalog.js';
 
 const geoCache = new Map();
@@ -36,23 +38,66 @@ function smoothClosedPath(points) {
   return shape;
 }
 
-/** Extrude a side profile (f = forward, y = up) across the car width. Front ends at -Z. */
-function extrudeProfile(points, totalWidth, bevelThickness, bevelSize) {
+/**
+ * Extrude a side profile (f = forward, y = up) across the car width. Front ends at -Z.
+ * The raw extrusion is welded and smooth-shaded, then optionally sculpted by `sculpt(x, y, z, halfLen)`
+ * (tumblehome, plan-view taper, …) so the body reads as a curved press panel instead of a faceted slab.
+ */
+function extrudeProfile(points, totalWidth, bevelThickness, bevelSize, sculpt = null) {
   const shape = smoothClosedPath(points);
   const depth = Math.max(0.02, totalWidth - bevelThickness * 2);
-  const geo = new THREE.ExtrudeGeometry(shape, {
+  const raw = new THREE.ExtrudeGeometry(shape, {
     depth,
     bevelEnabled: true,
     bevelThickness,
     bevelSize,
-    bevelSegments: 4,
-    curveSegments: 10,
+    bevelSegments: 5,
+    curveSegments: 14,
     steps: 1,
   });
-  geo.translate(0, 0, -depth / 2);
-  geo.rotateY(Math.PI / 2);
+  raw.translate(0, 0, -depth / 2);
+  raw.rotateY(Math.PI / 2);
+  // Smooth shading: drop per-face normals/UVs, weld coincident vertices by position, then sculpt.
+  raw.deleteAttribute('normal');
+  raw.deleteAttribute('uv');
+  const geo = mergeVertices(raw, 0.0006);
+  raw.dispose();
+  const pos = geo.attributes.position;
+  if (sculpt) {
+    let halfLen = 0;
+    for (let i = 0; i < pos.count; i++) halfLen = Math.max(halfLen, Math.abs(pos.getZ(i)));
+    for (let i = 0; i < pos.count; i++) pos.setX(i, sculpt(pos.getX(i), pos.getY(i), pos.getZ(i), halfLen));
+    pos.needsUpdate = true;
+  }
   geo.computeVertexNormals();
+  geo.computeBoundingSphere();
   return geo;
+}
+
+/** How strongly the glass canopy tapers inward from the belt line to the roof. */
+const CABIN_TAPER = 0.24;
+
+/** Painted body sculpt: tumblehome toward the shoulder line + nose/tail pinch over the last third. */
+function bodySculpt(sp) {
+  const ySill = 0.3;
+  const yBelt = Math.max(0.64, (sp.deckY || 0.9) - 0.02);
+  return (x, y, z, halfLen) => {
+    const ty = clamp01((y - ySill) / Math.max(0.2, yBelt - ySill));
+    const fy = 1 - 0.078 * ty * ty;
+    const tz = clamp01((Math.abs(z) - 0.62 * halfLen) / Math.max(0.01, 0.38 * halfLen));
+    const fz = 1 - 0.09 * tz * tz * (3 - 2 * tz);
+    return x * fy * fz;
+  };
+}
+
+/** Glass canopy sculpt: narrower at the roof than at the belt, like a real greenhouse. */
+function cabinSculpt(sp) {
+  const y0 = Math.min(...sp.cabin.map((pt) => pt[1]));
+  const y1 = sp.roofY;
+  return (x, y) => {
+    const t = clamp01((y - y0) / Math.max(0.2, y1 - y0));
+    return x * (1 - CABIN_TAPER * Math.pow(t, 1.2));
+  };
 }
 
 function box(w, h, d, mat, x = 0, y = 0, z = 0, cast = true) {
@@ -81,6 +126,11 @@ function sharedMat(name) {
           transparent: true,
           opacity: 0.9,
         });
+      case 'well':
+        // dark wheel-well liner + undertray: matte, never reflects
+        return new THREE.MeshStandardMaterial({ color: 0x050608, metalness: 0.05, roughness: 0.96, envMapIntensity: 0.15, side: THREE.DoubleSide });
+      case 'interior':
+        return new THREE.MeshStandardMaterial({ color: 0x0b0c10, metalness: 0.1, roughness: 0.85, envMapIntensity: 0.3 });
       case 'carbon':
         return new THREE.MeshStandardMaterial({ color: 0x111418, metalness: 0.55, roughness: 0.42, envMapIntensity: 0.9 });
       case 'blackTrim':
@@ -432,16 +482,116 @@ const STYLE_SPECS = {
     wingSpan: 1.86, bevelT: 0.18, bevelS: 0.095, cabinBevelT: 0.23, cabinBevelS: 0.135,
     headlightY: 0.54, headlightZ: -2.33, intakeY: 0.28, intakeZ: -2.36, hyperFin: true,
   },
+  // Lamborghini-style wedge: arrow nose, cab-forward greenhouse, very low roof, short flat deck.
+  wedge: {
+    glbKeys: ['hypercar', 'supercar'],
+    body: [
+      [-2.16, 0.2], [-1.0, 0.15], [0.9, 0.14], [2.06, 0.16], [2.34, 0.27], [2.3, 0.45],
+      [1.96, 0.58], [1.04, 0.74], [-0.02, 0.85], [-1.12, 0.9], [-2.08, 0.86], [-2.36, 0.68], [-2.32, 0.38],
+    ],
+    cabin: [[1.12, 0.71], [0.55, 1.0], [-0.02, 1.14], [-0.72, 1.16], [-1.3, 1.07], [-1.9, 0.85], [-0.95, 0.74]],
+    width: 2.12, cabinWidth: 1.52, wheelR: 0.37, wheelW: 0.33, axleF: 1.44, axleR: -1.42,
+    roofFront: -0.1, roofRear: -0.7, roofY: 1.16, deckY: 0.9, deckZ: 2.16, tailY: 0.72,
+    wingSpan: 1.9, bevelT: 0.18, bevelS: 0.095, cabinBevelT: 0.22, cabinBevelS: 0.13,
+    headlightY: 0.5, headlightZ: -2.3, intakeY: 0.27, intakeZ: -2.33,
+  },
+  // Ferrari-style berlinetta: long bonnet, cabin pushed back, fastback tail flowing off the roof.
+  berlinetta: {
+    glbKeys: ['supercar', 'coupe'],
+    body: [
+      [-2.22, 0.22], [-1.1, 0.17], [0.8, 0.17], [2.02, 0.2], [2.32, 0.36], [2.26, 0.58],
+      [1.9, 0.76], [1.25, 0.87], [0.5, 0.93], [-0.3, 0.96], [-1.2, 1.0], [-2.0, 0.92], [-2.3, 0.72], [-2.26, 0.42],
+    ],
+    cabin: [[0.64, 0.88], [0.22, 1.1], [-0.3, 1.27], [-0.95, 1.3], [-1.45, 1.2], [-2.06, 0.9], [-1.0, 0.88]],
+    width: 1.96, cabinWidth: 1.5, wheelR: 0.36, wheelW: 0.3, axleF: 1.48, axleR: -1.46,
+    roofFront: -0.36, roofRear: -0.95, roofY: 1.3, deckY: 0.98, deckZ: 2.2, tailY: 0.84,
+    wingSpan: 1.62, bevelT: 0.16, bevelS: 0.09, cabinBevelT: 0.21, cabinBevelS: 0.125,
+    headlightY: 0.68, headlightZ: -2.28, intakeY: 0.36, intakeZ: -2.3,
+  },
+  // Open speedster: no roof, only a low wraparound screen and two fairings behind the seats.
+  roadster: {
+    glbKeys: ['hypercar', 'supercar'],
+    body: [
+      [-2.26, 0.21], [-1.0, 0.16], [0.9, 0.15], [2.08, 0.18], [2.34, 0.32], [2.3, 0.52],
+      [1.96, 0.66], [1.0, 0.8], [-0.05, 0.9], [-1.12, 0.95], [-2.02, 0.9], [-2.34, 0.68], [-2.3, 0.4],
+    ],
+    cabin: [[1.1, 0.73], [0.74, 0.9], [0.3, 0.965], [-0.4, 0.975], [-1.15, 0.955], [-1.9, 0.85], [-1.0, 0.76]],
+    width: 2.04, cabinWidth: 1.4, wheelR: 0.37, wheelW: 0.32, axleF: 1.4, axleR: -1.38,
+    roofFront: 0.3, roofRear: -0.5, roofY: 0.97, deckY: 0.93, deckZ: 2.1, tailY: 0.76,
+    wingSpan: 1.7, bevelT: 0.18, bevelS: 0.09, cabinBevelT: 0.2, cabinBevelS: 0.12,
+    headlightY: 0.54, headlightZ: -2.28, intakeY: 0.28, intakeZ: -2.31, roadster: true,
+  },
+  // Le Mans long-tail: silhouette racer with a stretched rear deck, roof scoop, shark fin and big wing.
+  longtail: {
+    glbKeys: ['hypercar', 'racetrack'],
+    body: [
+      [-2.62, 0.2], [-1.2, 0.15], [0.9, 0.14], [2.06, 0.17], [2.34, 0.3], [2.3, 0.5],
+      [1.96, 0.64], [1.0, 0.77], [-0.05, 0.87], [-1.1, 0.93], [-2.2, 0.88], [-2.6, 0.7], [-2.58, 0.42],
+    ],
+    cabin: [[1.02, 0.74], [0.44, 0.99], [-0.12, 1.12], [-0.82, 1.14], [-1.5, 1.04], [-2.3, 0.8], [-1.0, 0.74]],
+    width: 2.06, cabinWidth: 1.46, wheelR: 0.37, wheelW: 0.32, axleF: 1.44, axleR: -1.36,
+    roofFront: -0.18, roofRear: -0.78, roofY: 1.14, deckY: 0.9, deckZ: 2.36, tailY: 0.72,
+    wingSpan: 1.94, bevelT: 0.18, bevelS: 0.095, cabinBevelT: 0.23, cabinBevelS: 0.135,
+    headlightY: 0.52, headlightZ: -2.28, intakeY: 0.27, intakeZ: -2.31, hyperFin: true, roofScoop: true, longFin: true,
+  },
 };
 
-function styleGeos(style) {
-  if (geoCache.has(style)) return geoCache.get(style);
-  const spec = STYLE_SPECS[style] || STYLE_SPECS.coupe;
+// ---------- modular vehicle kit ----------
+// Every roster car carries a deterministic `kit` (stretch, widen, height, wheel, roof, deck, rake).
+// deriveCarSpec() folds that kit into a copy of the family spec, so two cars sharing a family
+// still get their own proportions (long-tail GT, widebody, tall rally stance, low hypercar…).
+const kitSpecCache = new Map();
+export function deriveCarSpec(style, kit) {
+  const base = STYLE_SPECS[style] ? STYLE_SPECS[style] : STYLE_SPECS.coupe;
+  if (!kit || typeof kit !== 'object') return base;
+  const L = +kit.stretch || 1, W = +kit.widen || 1, H = +kit.height || 1;
+  const R = +kit.wheel || 1, RF = +kit.roof || 1, DK = +kit.deck || 1, RAKE = +kit.rake || 0;
+  const key = `${style}|${L}|${W}|${H}|${R}|${RF}|${DK}|${RAKE}`;
+  const hit = kitSpecCache.get(key);
+  if (hit) return hit;
+
+  const up = (h, y0, k) => h + (H - 1) * Math.max(0, h - y0) * k;
+  const s = { ...base };
+  s.__key = key;
+  // Body silhouette: length scales forward, height lifts the upper body, a small rake tilts the beltline.
+  s.body = base.body.map(([f, h]) => [
+    f * L,
+    (h < 0.5 ? Math.max(0.12, h + (H - 1) * 0.12) : up(h, 0.3, 1.5)) + RAKE * (f > 0 ? 1 : -0.5),
+  ]);
+  // Greenhouse: shorter/taller roof by roof factor, forward position follows the stretched body.
+  s.cabin = base.cabin.map(([f, h]) => [f * (0.72 + 0.28 * L) * RF, up(h, 0.72, 1.55)]);
+  s.width = base.width * W;
+  s.cabinWidth = base.cabinWidth * (0.55 + 0.45 * W);
+  s.wheelR = base.wheelR * R;
+  s.wheelW = base.wheelW * (0.6 + 0.4 * W);
+  s.axleF = base.axleF * L;
+  s.axleR = base.axleR * L;
+  s.roofFront = base.roofFront * (0.8 + 0.2 * L) * RF;
+  s.roofRear = base.roofRear * (0.8 + 0.2 * L) * RF;
+  s.roofY = up(base.roofY, 0.72, 1.55);
+  s.deckY = up(base.deckY, 0.5, 1.4);
+  s.deckZ = base.deckZ * DK;
+  s.tailY = up(base.tailY, 0.4, 1.3);
+  s.wingSpan = base.wingSpan * W;
+  s.headlightY = up(base.headlightY, 0.35, 1.3);
+  s.headlightZ = base.headlightZ * L;
+  s.intakeY = base.intakeY + (H - 1) * 0.14;
+  s.intakeZ = base.intakeZ * L;
+  s.bevelT = base.bevelT * (0.85 + 0.15 * W);
+  kitSpecCache.set(key, s);
+  return s;
+}
+
+function styleGeos(style, spec) {
+  const sp = spec || STYLE_SPECS[style] || STYLE_SPECS.coupe;
+  const key = sp.__key || style;
+  if (geoCache.has(key)) return geoCache.get(key);
   const geos = {
-    body: extrudeProfile(spec.body, spec.width, spec.bevelT, spec.bevelS),
-    cabin: extrudeProfile(spec.cabin, spec.cabinWidth, spec.cabinBevelT, spec.cabinBevelS),
+    body: extrudeProfile(sp.body, sp.width, sp.bevelT, sp.bevelS, bodySculpt(sp)),
+    cabin: extrudeProfile(sp.cabin, sp.cabinWidth, sp.cabinBevelT, sp.cabinBevelS, cabinSculpt(sp)),
   };
-  geoCache.set(style, geos);
+  geos.cabinTaper = { y0: Math.min(...sp.cabin.map((pt) => pt[1])), y1: sp.roofY, k: CABIN_TAPER };
+  geoCache.set(key, geos);
   return geos;
 }
 
@@ -523,7 +673,8 @@ function clamp01(v) { return Math.max(0, Math.min(1, v)); }
 export class CarVisual {
   constructor(style = 'coupe', look = {}, opts = {}) {
     this.style = STYLE_SPECS[style] ? style : 'coupe';
-    this.spec = STYLE_SPECS[this.style];
+    this.kit = look && look.kit && typeof look.kit === 'object' ? look.kit : null;
+    this.spec = deriveCarSpec(this.style, this.kit);
     this.opts = opts;
     this.group = new THREE.Group();
     this.group.name = 'car';
@@ -590,6 +741,7 @@ export class CarVisual {
       if (c !== this.spoilerGroup) this.shell.remove(c);
     }
     this.flames = [];
+    this.boostLight = null;
     this.wheels = [];
     const s = this.spec;
     const paint = this.paintMat;
@@ -714,208 +866,138 @@ export class CarVisual {
 
   _buildProcedural() {
     const s = this.spec;
-    const geos = styleGeos(this.style);
+    const geos = carShapeGeos(s, this.style);
+    const d = geos.details;
     const carbon = sharedMat('carbon');
     const trim = sharedMat('blackTrim');
     const glass = sharedMat('glass');
 
-    // Main painted body
-    const body = new THREE.Mesh(geos.body, this.paintMat);
+    // Sculpted lofted body shell (paint): nose blade, raised fenders, hood valley, wide hips,
+    // wheel-arch cut-outs and a Kamm tail — see carShape.js.
+    const body = new THREE.Mesh(geos.hull, this.paintMat);
     body.castShadow = true;
     body.receiveShadow = true;
     this.shell.add(body);
+    // Glass canopy lofted from the spec's cabin profile (windshield → roof → engine-cover glass)
+    const canopy = new THREE.Mesh(geos.canopy, glass);
+    canopy.castShadow = true;
+    canopy.renderOrder = 1;
+    this.shell.add(canopy);
 
-    // Glass canopy / greenhouse
-    const cabin = new THREE.Mesh(geos.cabin, glass);
-    cabin.castShadow = true;
-    this.shell.add(cabin);
+    // Detail parts, merged per material (few draw calls, all cached per body spec)
+    const add = (geo, mat, cast = true) => {
+      if (!geo) return null;
+      const m = new THREE.Mesh(geo, mat);
+      m.castShadow = cast;
+      this.shell.add(m);
+      return m;
+    };
+    add(d.paint, this.paintMat);
+    add(d.carbon, carbon);
+    add(d.trim, trim, false);
+    add(d.under, this.underMat);
+    add(d.well, sharedMat('well'), false);
+    add(d.interior, sharedMat('interior'), false);
+    add(d.chrome, sharedMat('chromeTrim'), false);
+    add(d.plate, sharedMat('plate'), false);
+    add(d.head, this.headMat, false);
+    add(d.brake, this.brakeMat, false);
 
-    // Painted roof panel over the glass canopy
-    const roofLen = Math.abs(s.roofRear - s.roofFront) + 0.12;
-    const roofZ = -(s.roofFront + s.roofRear) / 2;
-    const roof = box(s.cabinWidth * 0.74, 0.05, roofLen, this.paintMat, 0, s.roofY + 0.005, roofZ);
-    roof.castShadow = true;
-    this.shell.add(roof);
-
-    // A-pillars (painted) hugging the real glass leading edge — no more bars poking through the hood
-    const cabF = s.cabin[0];
-    const roofF = s.cabin[2];
-    const pz0 = -cabF[0] - 0.02, py0 = cabF[1] + 0.03;
-    const pz1 = -roofF[0] + 0.02, py1 = roofF[1] - 0.035;
-    const pLen = Math.hypot(pz1 - pz0, py1 - py0) + 0.02;
-    const pPitch = -Math.atan2(py1 - py0, pz1 - pz0);
-    for (const side of [-1, 1]) {
-      const pillar = box(0.062, 0.04, pLen, this.paintMat, side * (s.cabinWidth * 0.425), (py0 + py1) / 2, (pz0 + pz1) / 2);
-      pillar.rotation.x = pPitch;
-      this.shell.add(pillar);
-    }
-
-    // Front splitter
-    const frontZ = -Math.max(...s.body.map((p) => p[0]));
-    const rearZ = -Math.min(...s.body.map((p) => p[0]));
-    const splitter = box(s.width * 0.94, 0.045, 0.42, this.underMat, 0, 0.135, frontZ + 0.1);
-    this.shell.add(splitter);
-    // Splitter end fences
-    for (const side of [-1, 1]) {
-      this.shell.add(box(0.035, 0.1, 0.4, carbon, side * s.width * 0.46, 0.185, frontZ + 0.12));
-    }
-
-    // Front grille / lower intake
-    this.shell.add(box(s.width * 0.52, 0.15, 0.07, trim, 0, s.intakeY, s.intakeZ, false));
-    // Side brake ducts
-    for (const side of [-1, 1]) {
-      this.shell.add(box(0.3, 0.12, 0.06, trim, side * s.width * 0.3, s.intakeY + 0.03, s.intakeZ + 0.02, false));
-    }
-
-    // Headlights: slim angled LED blades
-    for (const side of [-1, 1]) {
-      const hl = box(0.42, 0.065, 0.09, this.headMat, side * (s.width / 2 - 0.38), s.headlightY, s.headlightZ, false);
-      hl.rotation.z = side * -0.16;
-      hl.rotation.y = side * -0.22;
-      this.shell.add(hl);
-      // DRL accent strip
-      const drl = box(0.26, 0.022, 0.05, this.headMat, side * (s.width / 2 - 0.4), s.headlightY - 0.075, s.headlightZ - 0.01, false);
-      drl.rotation.z = side * -0.16;
-      this.shell.add(drl);
-    }
-
-    // Sloped hood vents
-    const hoodY = s.body[7][1] + 0.015;
-    for (const side of [-1, 1]) {
-      const vent = box(0.22, 0.025, 0.5, trim, side * 0.36, hoodY + 0.02, -(s.body[7][0] + 0.42), false);
-      vent.rotation.x = 0.12;
-      this.shell.add(vent);
-    }
-
-    // Side skirts
-    const skirtLen = s.axleF - s.axleR - s.wheelR * 2 - 0.12;
-    for (const side of [-1, 1]) {
-      this.shell.add(box(0.09, 0.1, skirtLen, this.underMat, side * (s.width / 2 - 0.01), 0.2, -(s.axleF + s.axleR) / 2));
-    }
-
-    // Door mirrors: short stalk, sculpted housing and a real glass face on the rear
-    const beltY = cabF[1] + 0.1;
-    const mz = -0.58;
-    for (const side of [-1, 1]) {
-      const mx = side * (s.width / 2 - 0.13);
-      this.shell.add(box(0.13, 0.024, 0.05, trim, mx + side * 0.045, beltY + 0.005, mz, false));
-      const cap = box(0.165, 0.085, 0.105, this.paintMat, mx + side * 0.1, beltY + 0.04, mz - 0.012);
-      cap.rotation.y = side * -0.16;
-      this.shell.add(cap);
-      this.shell.add(box(0.125, 0.06, 0.012, sharedMat('chromeTrim'), mx + side * 0.1, beltY + 0.04, mz + 0.044, false));
-    }
-
-    // Rear diffuser: dark tunnel + carbon fins that stand proud of the bumper
-    this.shell.add(box(s.width * 0.76, 0.11, 0.3, this.underMat, 0, 0.235, rearZ - 0.02));
-    this.shell.add(box(s.width * 0.8, 0.19, 0.06, carbon, 0, 0.31, rearZ + 0.015));
-    for (let i = -2; i <= 2; i++) {
-      const fin = box(0.028, 0.2, 0.4, carbon, i * s.width * 0.125, 0.205, rearZ + 0.06);
-      fin.rotation.x = -0.12;
-      this.shell.add(fin);
-    }
-
-    // Quad chrome exhaust tips (two per side) with dark inner bores
-    const tipGeo = new THREE.CylinderGeometry(0.048, 0.052, 0.2, 16, 1, true);
-    tipGeo.rotateX(Math.PI / 2);
-    const boreGeo = new THREE.CylinderGeometry(0.034, 0.034, 0.05, 14, 1, true);
-    boreGeo.rotateX(Math.PI / 2);
-    for (const side of [-1, 1]) {
-      for (const off of [-0.072, 0.072]) {
-        const ex = new THREE.Mesh(tipGeo, sharedMat('chromeTrim'));
-        ex.position.set(side * 0.3 + off, 0.3, rearZ + 0.07);
-        this.shell.add(ex);
-        const bore = new THREE.Mesh(boreGeo, sharedMat('blackTrim'));
-        bore.position.set(side * 0.3 + off, 0.3, rearZ + 0.02);
-        this.shell.add(bore);
-      }
-      // Nitro flame cone (hidden unless boosting)
-      const flameGeo = new THREE.ConeGeometry(0.062, 0.6, 10, 1, true);
-      flameGeo.rotateX(Math.PI / 2);
+    // Nitro flames on the twin centre exhausts (hidden unless boosting)
+    const rearZ = Math.max(...s.body.map((pt) => -pt[0]));
+    const tailTop = carProportions(s).tailTop;
+    const flameGeo = new THREE.ConeGeometry(0.095, 1.15, 12, 1, true);
+    flameGeo.rotateX(Math.PI / 2);
+    flameGeo.translate(0, 0, 0.5);
+    for (const off of [-0.15, -0.235]) {
       const flame = new THREE.Mesh(flameGeo, sharedMat('flame'));
-      flame.position.set(side * 0.3, 0.3, rearZ + 0.36);
+      flame.position.set(0, tailTop - 0.11 + off, rearZ + 0.11);
       flame.visible = false;
       this.shell.add(flame);
       this.flames.push(flame);
     }
+    // Boost glow: a cyan point light that flares behind the car while the turbo is lit
+    this.boostLight = new THREE.PointLight(0x66d9ff, 0, 9, 2.0);
+    this.boostLight.position.set(0, 0.5, rearZ + 1.15);
+    this.shell.add(this.boostLight);
 
-    // ---- micro details: the small last-stitch touches ----
-    // Shark-fin antenna on the rear of the roof
-    const fin = box(0.032, 0.07, 0.2, trim, 0, s.roofY + 0.058, roofZ - roofLen * 0.3);
-    fin.rotation.x = -0.38;
-    this.shell.add(fin);
-    // Flush chrome door handles on both flanks
-    for (const side of [-1, 1]) this.shell.add(box(0.026, 0.026, 0.16, sharedMat('chromeTrim'), side * (s.width / 2 + 0.004), s.deckY - 0.07, 0.26, false));
-    // Resting wipers tucked at the base of the windshield
-    for (const side of [-1, 1]) {
-      const w = box(0.44, 0.016, 0.026, trim, side * 0.24, cabF[1] + 0.05, -cabF[0] + 0.085, false);
-      w.rotation.z = side * 0.1;
-      w.rotation.x = 0.24;
-      this.shell.add(w);
+    // Per-car livery from the modular kit (accent stripes / pinstripe / side blades)
+    if (this.kit && this.kit.livery && this.kit.livery !== 'none') {
+      try { this._buildLivery(this.kit); } catch (err) { console.warn('[car] livery skipped', err); }
     }
-    // Rear badge, amber side repeaters and a red front tow strap
-    this.shell.add(box(0.1, 0.034, 0.012, sharedMat('chromeTrim'), 0, s.tailY - 0.12, rearZ + 0.042, false));
-    for (const side of [-1, 1]) this.shell.add(box(0.012, 0.03, 0.1, sharedMat('caliper'), side * (s.width / 2 + 0.006), cabF[1] - 0.2, -s.axleF + 0.72, false));
+  }
 
-    // Small recessed license plate: dark frame + pale plate
-    this.shell.add(box(0.52, 0.2, 0.035, carbon, 0, 0.47, rearZ + 0.035));
-    this.shell.add(box(0.42, 0.125, 0.02, sharedMat('plate'), 0, 0.47, rearZ + 0.06, false));
-
-    // Split LED taillights: dark lens housing with a sculpted outer blade + inner slash per side
-    for (const side of [-1, 1]) {
-      const hx = side * s.width * 0.315;
-      this.shell.add(box(s.width * 0.27, 0.11, 0.035, carbon, hx, s.tailY, rearZ + 0.012, false));
-      const outer = box(s.width * 0.2, 0.034, 0.04, this.brakeMat, hx + side * s.width * 0.02, s.tailY + 0.012, rearZ + 0.04, false);
-      outer.rotation.z = side * -0.07;
-      this.shell.add(outer);
-      const inner = box(s.width * 0.085, 0.03, 0.04, this.brakeMat, hx - side * s.width * 0.095, s.tailY - 0.03, rearZ + 0.04, false);
-      inner.rotation.z = side * -0.2;
-      this.shell.add(inner);
-      // Outer corner hook wrapping onto the quarter panel
-      this.shell.add(box(0.035, 0.1, 0.09, this.brakeMat, side * s.width * 0.44, s.tailY + 0.015, rearZ - 0.035, false));
-    }
-    // High-mount brake strip on rear glass edge
-    this.shell.add(box(s.cabinWidth * 0.42, 0.022, 0.035, this.brakeMat, 0, s.roofY - 0.12, rearZ - 1.02, false));
-
-    // Rear deck grille / engine cover slats
-    const deckZ = -s.deckZ + 0.55;
-    for (let i = 0; i < 4; i++) {
-      const slat = box(s.cabinWidth * 0.6, 0.02, 0.08, trim, 0, s.deckY + 0.02 - i * 0.008, deckZ + 0.28 - i * 0.14, false);
-      slat.rotation.x = -0.06;
-      this.shell.add(slat);
-    }
-
-    // Style-specific extras
-    if (s.roofScoop) {
-      const scoop = box(0.36, 0.09, 0.42, this.paintMat, 0, s.roofY + 0.06, roofZ - 0.12);
-      this.shell.add(scoop);
-      this.shell.add(box(0.28, 0.04, 0.06, trim, 0, s.roofY + 0.07, roofZ - 0.34, false));
-    }
-    if (s.rallyLights) {
-      // Light pod on the hood edge
-      for (let i = -1; i <= 1; i++) {
-        const lampGeo = new THREE.CylinderGeometry(0.085, 0.085, 0.06, 16);
-        lampGeo.rotateX(Math.PI / 2);
-        const lamp = new THREE.Mesh(lampGeo, this.headMat);
-        lamp.position.set(i * 0.24, 0.88, -2.1);
-        this.shell.add(lamp);
-      }
-    }
-    if (s.raceLivery) {
-      // Contrasting racing stripe on hood/roof + big side intake
-      const stripeMat = sharedMat('blackTrim');
-      const stripe = box(0.3, 0.03, 1.5, stripeMat, 0, 0.815, -0.7, false);
-      stripe.rotation.x = 0.14;
-      this.shell.add(stripe);
+  /** Accent livery painted over the body — gives each roster car its own racing identity. */
+  _buildLivery(kit) {
+    const s = this.spec;
+    const P = carProportions(s);
+    const mat = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color(kit.accent || '#f8fafc'),
+      metalness: 0.45,
+      roughness: 0.32,
+      clearcoat: 0.75,
+      clearcoatRoughness: 0.14,
+      envMapIntensity: 1.0,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.liveryMat = mat;
+    const W2 = s.width / 2;
+    const roofLen = Math.abs(s.roofRear - s.roofFront) + 0.14;
+    const roofZ = -(s.roofFront + s.roofRear) / 2;
+    if (kit.livery === 'stripes') {
+      // Twin centre racing stripes over hood (following the hood valley), roof and rear deck
+      const w = Math.max(0.085, s.cabinWidth * 0.062);
+      const x = Math.max(0.09, s.cabinWidth * 0.085);
+      const f0 = P.fCowl + 0.05;
+      const f1 = P.fAxF + 0.5;
       for (const side of [-1, 1]) {
-        this.shell.add(box(0.05, 0.26, 0.62, stripeMat, side * (s.width / 2 - 0.005), 0.62, 0.55, false));
-        this.shell.add(box(0.05, 0.24, 0.5, stripeMat, side * (s.width / 2 - 0.005), 0.6, -0.62, false));
+        const sx = side * x;
+        for (let i = 0; i < 6; i++) {
+          const fa = f0 + (f1 - f0) * (i / 6), fb = f0 + (f1 - f0) * ((i + 1) / 6);
+          const ya = hoodValleyY(P, fa) + 0.02, yb = hoodValleyY(P, fb) + 0.02;
+          const len = Math.hypot(fa - fb, yb - ya) + 0.016;
+          const st = box(w, 0.014, len, mat, sx, (ya + yb) / 2, -(fa + fb) / 2, false);
+          st.rotation.x = Math.atan2(yb - ya, fa - fb);
+          this.shell.add(st);
+        }
+        this.shell.add(box(w, 0.014, roofLen, mat, sx, s.roofY + 0.036, roofZ, false));
+        const da = -0.90 * P.Lr, db = -P.Lr + 0.10;
+        const dya = P.topBase(da) + 0.04, dyb = P.topBase(db) - 0.02;
+        const dlen = Math.hypot(da - db, dya - dyb) + 0.02;
+        const dst = box(w * 1.2, 0.014, dlen, mat, sx * 1.2, (dya + dyb) / 2, -(da + db) / 2, false);
+        dst.rotation.x = Math.atan2(dyb - dya, da - db);
+        this.shell.add(dst);
       }
-    }
-    if (s.hyperFin) {
-      // Shark fin connecting roof to rear deck
-      const fin = box(0.035, 0.2, 0.9, this.paintMat, 0, s.deckY + 0.14, -1.55);
-      fin.rotation.x = 0.16;
-      this.shell.add(fin);
+    } else if (kit.livery === 'pinstripe') {
+      // Thin coach line down both flanks at shoulder height, between the wheel arches
+      const fA = P.fCowl - 0.25, fB = P.fAxR - P.rArch - 0.12;
+      const len = Math.abs(fA - fB);
+      const y = P.beltY - 0.075;
+      for (const side of [-1, 1]) {
+        this.shell.add(box(0.02, 0.045, len, mat, side * (W2 * 0.945), y, -(fA + fB) / 2, false));
+      }
+    } else if (kit.livery === 'split') {
+      // Two-tone side blades on the doors + a hood spear
+      const fA = P.fCowl - 0.42, fB = P.fAxR + P.rArch + 0.14;
+      const len = Math.abs(fA - fB);
+      for (const side of [-1, 1]) {
+        const blade = box(0.03, 0.17 * kit.height, len, mat, side * (W2 * 0.94), 0.44, -(fA + fB) / 2, false);
+        blade.rotation.z = side * 0.035;
+        this.shell.add(blade);
+        const blade2 = box(0.026, 0.05 * kit.height, len * 0.7, mat, side * (W2 * 0.945), 0.60, -(fA + fB) / 2 + 0.1, false);
+        this.shell.add(blade2);
+      }
+      const f0 = P.fCowl + 0.06, f1 = P.fAxF + 0.66;
+      for (let i = 0; i < 5; i++) {
+        const fa = f0 + (f1 - f0) * (i / 5), fb = f0 + (f1 - f0) * ((i + 1) / 5);
+        const ya = hoodValleyY(P, fa) + 0.022, yb = hoodValleyY(P, fb) + 0.022;
+        const l = Math.hypot(fa - fb, yb - ya) + 0.014;
+        const st = box(0.085, 0.014, l, mat, 0, (ya + yb) / 2, -(fa + fb) / 2, false);
+        st.rotation.x = Math.atan2(yb - ya, fa - fb);
+        this.shell.add(st);
+      }
     }
   }
 
@@ -1117,19 +1199,23 @@ export class CarVisual {
     // Brake lights (smooth)
     const targetBrake = dyn.braking || dyn.handbrake ? 1 : 0;
     this.brakeLevel += (targetBrake - this.brakeLevel) * Math.min(1, dt * 14);
-    this.brakeMat.emissiveIntensity = 1.0 + this.brakeLevel * 5.5;
+    // Kept moderate: the full-width LED bar is big, so a higher value blows out to a white slab
+    // under the night bloom instead of glowing red.
+    this.brakeMat.emissiveIntensity = 0.9 + this.brakeLevel * 2.4;
 
-    // Nitro flames
-    const targetBoost = dyn.boosting ? 1 : 0;
-    this.boostLevel += (targetBoost - this.boostLevel) * Math.min(1, dt * 10);
+    // Nitro flames — driven by the numeric turbo level (spool 0..1, canisters push it past 1)
+    const targetBoost = dyn.boosting ? Math.max(0.15, Math.min(1.4, dyn.boost == null ? 1 : dyn.boost)) : 0;
+    this.boostLevel += (targetBoost - this.boostLevel) * Math.min(1, dt * (targetBoost > this.boostLevel ? 13 : 7));
     for (let i = 0; i < this.flames.length; i++) {
       const f = this.flames[i];
-      f.visible = this.boostLevel > 0.05;
+      f.visible = this.boostLevel > 0.04;
       if (f.visible) {
-        const flick = 0.85 + Math.sin(performance.now() * 0.05 + i * 2.1) * 0.18;
-        f.scale.set(1, 1, Math.max(0.05, this.boostLevel * flick * 1.25));
+        const flick = 0.84 + Math.sin(performance.now() * 0.05 + i * 2.1) * 0.2;
+        const wid = 0.8 + 0.3 * Math.min(1, this.boostLevel);
+        f.scale.set(wid, wid, Math.max(0.05, this.boostLevel * flick * (1.0 + 0.5 * Math.min(1.2, this.boostLevel))));
       }
     }
+    if (this.boostLight) this.boostLight.intensity = this.boostLevel * 30;
 
     // Body roll & pitch
     if (this.shell) {

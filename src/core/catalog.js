@@ -1,3 +1,4 @@
+import { MAP_CATALOG, HANDCRAFTED_MAPS } from '../world/mapCatalog.js';
 // Central game catalog: cars, paints, finishes, spoilers, and Horizon Pass tiers.
 
 export const CARS = [
@@ -137,14 +138,28 @@ export const TIRES = [
   { id: 'gravel-pro', name: 'Gravel Pro', price: 4000, width: 1.16, radius: 1.1, tread: 'knobby', grip: 1.02, desc: 'Tall reinforced knobby for shortcuts and rough ground.' },
 ];
 
-// Bot difficulty: speed is a fraction of the player's top speed; jitter = speed wobble,
-// rubberUp / rubberDown = catch-up and ease-off when far behind / ahead, corner = cornering
-// confidence, aggro = how hard rivals fight back and lean on the racing line.
+// Bot difficulty. Every level is a full profile, so the four settings drive clearly differently:
+//   speed (+ i·spread per bot, + up to 2.5 % roll)  base pace as a fraction of the player's top speed
+//   corner    cornering confidence — bots lift by  curvature · 0.42 · corner  (° of bend ahead)
+//   jitter    throttle wobble (speed noise),  wobble  lateral lane sway,  aggro  contact/lane push-back
+//   launch    start-reaction multiplier (bigger = slower off the line)
+//   easeStart / easeMax / easeRate    bot AHEAD of the player by easeStart metres → sheds up to easeMax
+//                                     of its speed, growing by easeRate per extra metre
+//   chaseStart / chaseMax / chaseRate player AHEAD by chaseStart metres → bot adds up to chaseMax
+// Easy therefore backs right off when it leads and barely chases; Ultra barely backs off at all.
 export const BOT_LEVELS = [
-  { id: 'easy', name: 'Easy', tag: 'Cruise', speed: 0.7, spread: 0.03, jitter: 0.04, rubberUp: 0.06, rubberDown: 0.14, corner: 0.7, aggro: 0.55, wobble: 1.7, desc: 'Relaxed rivals that lift early — good for learning the routes.' },
-  { id: 'medium', name: 'Medium', tag: 'Rival', speed: 0.82, spread: 0.035, jitter: 0.03, rubberUp: 0.13, rubberDown: 0.1, corner: 1, aggro: 1, wobble: 1.3, desc: 'The classic grid — close racing with some rubber-banding.' },
-  { id: 'hard', name: 'Hard', tag: 'Pro', speed: 0.91, spread: 0.03, jitter: 0.018, rubberUp: 0.15, rubberDown: 0.06, corner: 1.15, aggro: 1.35, wobble: 0.95, desc: 'Fast, consistent bots that punish mistakes and hold their line.' },
-  { id: 'ultra', name: 'Ultra Hard', tag: 'Insane', speed: 0.985, spread: 0.02, jitter: 0.008, rubberUp: 0.18, rubberDown: 0.03, corner: 1.3, aggro: 1.7, wobble: 0.6, desc: 'Near your top speed with almost no wobble. Use nitro, jumps and shortcuts.' },
+  { id: 'easy', name: 'Easy', tag: 'Cruise', speed: 0.58, spread: 0.025, jitter: 0.05, corner: 0.55, aggro: 0.5, wobble: 1.9, launch: 1.7,
+    easeStart: 20, easeMax: 0.42, easeRate: 0.0016, chaseStart: 80, chaseMax: 0.02, chaseRate: 0.0002,
+    desc: 'Slow, wobbly rivals that lift in every bend, react late at the start and ease right off once they lead — made for learning the routes.' },
+  { id: 'medium', name: 'Medium', tag: 'Rival', speed: 0.8, spread: 0.03, jitter: 0.03, corner: 1, aggro: 1, wobble: 1.3, launch: 1,
+    easeStart: 65, easeMax: 0.2, easeRate: 0.0007, chaseStart: 55, chaseMax: 0.13, chaseRate: 0.0005,
+    desc: 'The classic grid — a real fight, but they still back off when they pull away.' },
+  { id: 'hard', name: 'Hard', tag: 'Pro', speed: 0.9, spread: 0.028, jitter: 0.018, corner: 1.15, aggro: 1.35, wobble: 0.95, launch: 0.8,
+    easeStart: 110, easeMax: 0.09, easeRate: 0.00035, chaseStart: 50, chaseMax: 0.15, chaseRate: 0.0006,
+    desc: 'Fast, consistent bots that rarely lift and hunt you down when you lead.' },
+  { id: 'ultra', name: 'Ultra Hard', tag: 'Insane', speed: 0.98, spread: 0.02, jitter: 0.008, corner: 1.28, aggro: 1.7, wobble: 0.6, launch: 0.6,
+    easeStart: 180, easeMax: 0.03, easeRate: 0.00015, chaseStart: 45, chaseMax: 0.12, chaseRate: 0.0006,
+    desc: 'Near your top speed, almost no wobble and no mercy when you are ahead. Use nitro, shortcuts and jumps.' },
 ];
 export const BOT_LEVEL_IDS = BOT_LEVELS.map((b) => b.id);
 export function getBotLevel(id) {
@@ -200,8 +215,27 @@ export const PASS_TIERS = Array.from({ length: MAX_PASS_TIERS }, (_, i) => {
   };
 });
 
+// Full roster registry — roster.js registers its generated cars here so every existing
+// getCar(id) lookup (garage, engine, AI, save migration) can resolve roster cars too.
+const EXTRA_CARS = [];
+const EXTRA_BY_ID = {};
+export function registerCars(list) {
+  if (!Array.isArray(list)) return;
+  for (const c of list) {
+    if (!c || !c.id || EXTRA_BY_ID[c.id]) continue;
+    EXTRA_BY_ID[c.id] = c;
+    EXTRA_CARS.push(c);
+  }
+}
+export function allCars() {
+  return CARS.concat(EXTRA_CARS.filter((c) => !CARS.some((k) => k.id === c.id)));
+}
+
 export function getCar(id) {
-  return CARS.find((c) => c.id === id) || CARS[0];
+  return CARS.find((c) => c.id === id) || EXTRA_BY_ID[id] || CARS[0];
+}
+export function hasCar(id) {
+  return CARS.some((c) => c.id === id) || !!EXTRA_BY_ID[id];
 }
 
 export function getPaintHex(nameOrHex, fallback = '#1d4ed8') {
@@ -219,53 +253,28 @@ export function paintName(hex) {
 // =====================================================================
 // Routes (map selector cards on the Drive menu)
 // =====================================================================
-export const MAPS = [
-  {
-    id: 'savanna',
-    name: 'Savanna Mountain Highway',
-    badge: 'DAY · HILLS',
-    visual: 'visual-savanna',
-    desc: 'Sunlit curves, layered trees, rolling elevation and fast S-bends.',
-    tags: ['Lush', 'Fast', 'Drift-friendly'],
-    tag: 'SAVANNA MOUNTAIN HIGHWAY · DAYLIGHT',
-  },
-  {
-    id: 'tokyo',
-    name: 'Tokyo Expressway',
-    badge: 'NIGHT · WET',
-    visual: 'visual-tokyo',
-    desc: 'Wet dark asphalt, elevated expressway, neon signs and crisp skyline.',
-    tags: ['Neon', 'Wet PBR', 'Technical'],
-    tag: 'TOKYO EXPRESSWAY · NIGHT · WET',
-  },
-  {
-    id: 'forest',
-    name: 'Redwood & Autumn Pass',
-    badge: 'DAY · AUTUMN',
-    visual: 'visual-forest',
-    desc: 'Two-lane mountain tarmac under giant pines and amber maples.',
-    tags: ['Forest', 'Sweeping', 'Elevation'],
-    tag: 'REDWOOD & AUTUMN PASS · AFTERNOON',
-  },
-  {
-    id: 'town',
-    name: 'European Hillside Town',
-    badge: 'GOLDEN HOUR',
-    visual: 'visual-town',
-    desc: 'Cobblestone circuit between pastel facades, plaza fountain and cafe awnings.',
-    tags: ['Cobble', 'Technical', 'Plaza'],
-    tag: 'EUROPEAN HILLSIDE TOWN · GOLDEN HOUR',
-  },
-  {
-    id: 'coast',
-    name: 'Mediterranean Cliffs',
-    badge: 'DAY · OCEAN',
-    visual: 'visual-coast',
-    desc: 'Fast cliffside highway beside sparkling ocean, palms and tunnel arches.',
-    tags: ['High speed', 'Ocean', 'Tunnels'],
-    tag: 'MEDITERRANEAN CLIFFS · BLUE SKY HIGHWAY',
-  },
-];
+// 5 handcrafted routes + 12 generated biome routes, one per biome (see src/world/mapCatalog.js + genMap.js).
+// MAPS keeps the compact picker fields (id, name, badge, visual, desc, tags, tag) and adds
+// biome / biomeLabel / isNight / handcrafted so the Drive picker can group and filter them.
+export const MAPS = MAP_CATALOG.map((m) => ({
+  id: m.id,
+  name: m.name,
+  badge: m.badge,
+  visual: m.visual,
+  desc: m.desc,
+  tags: m.tags,
+  tag: m.tag,
+  biome: m.biome,
+  biomeLabel: m.biomeLabel,
+  isNight: !!m.isNight,
+  handcrafted: !!m.handcrafted,
+  preview: m.preview || null,
+  thumb: m.thumb || null,
+  moodLabel: m.moodLabel || null,
+  estLen: m.estLen || null,
+  landmark: m.landmark || null,
+}));
+export const HANDCRAFTED_MAP_COUNT = HANDCRAFTED_MAPS.length;
 
 export const MAP_IDS = MAPS.map((m) => m.id);
 
